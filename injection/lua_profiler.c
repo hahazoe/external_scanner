@@ -9,15 +9,12 @@
 
 #define LP_THREAD_HASH_CAP 2048
 #define LP_METHOD_META_CAP COCOS_DEBUG_IPC_METHOD_DICT_CAP
-#define LP_METHOD_HASH_CAP 8192
-#define LP_LOCAL_ACC_CAP 512
-#define LP_LOCAL_ACC_HASH 1024
+#define LP_METHOD_HASH_CAP (LP_METHOD_META_CAP * 2u)
+#define LP_LOCAL_ACC_CAP COCOS_DEBUG_IPC_METHOD_DICT_CAP
 #define LP_LOCAL_INTERVAL_CAP 4096
 #define LP_LOCAL_LINE_CAP 64
-#define LP_NAME_CACHE_CAP 1024
-#define LP_NAME_CACHE_HASH 2048
 #define LP_LINE_HASH_CAP 128
-#define LP_PCALL_CAP 32
+#define LP_PCALL_CAP COCOS_DEBUG_LUA_PROFILER_STACK_CAP
 
 typedef struct LpStackEntry {
     uint32_t method_id;
@@ -59,11 +56,12 @@ typedef struct LpInterval {
 } LpInterval;
 
 typedef struct LpThreadStorage {
-    LpLocalAcc accs[LP_LOCAL_ACC_CAP];
+    LpLocalAcc *accs;
+    uint32_t acc_capacity;
     LpInterval intervals[LP_LOCAL_INTERVAL_CAP];
     LpLineAcc lines[LP_LOCAL_LINE_CAP];
     uint16_t line_hash[LP_LINE_HASH_CAP];
-    uint16_t acc_hash[LP_LOCAL_ACC_HASH]; /* method_id -> acc index + 1 */
+    uint16_t acc_slot[LP_LOCAL_ACC_CAP + 1]; /* method_id -> acc index + 1 */
 } LpThreadStorage;
 
 typedef struct LpPcallBase {
@@ -101,6 +99,7 @@ typedef struct LpThread {
        two would break sum(method self) == lua_cpu == script + c. */
     uint64_t outside_qpc;
     uint64_t outside_last_qpc;
+    int outside_open;
     /* Thread's currently executing line (index into storage->lines + 1);
        0 when line capture is off or nothing has been sampled yet. */
     uint32_t open_line;
@@ -123,20 +122,6 @@ typedef struct LpMethodMeta {
     char key[COCOS_DEBUG_IPC_METHOD_KEY];
 } LpMethodMeta;
 
-typedef struct LpNameCache {
-    const void *source;
-    const void *name;
-    int linedefined;
-    char what0;
-    uint32_t method_id;
-    uint16_t kind;
-    uint16_t flags;
-    /* Content fingerprints: a recycled TString address must not produce a
-       false hit after the old string is garbage-collected. */
-    char source_head[16];
-    char name_head[16];
-} LpNameCache;
-
 typedef struct LpFrameState {
     int active;
     uint64_t sequence;
@@ -146,7 +131,7 @@ typedef struct LpFrameState {
 } LpFrameState;
 
 static CocosDebugLuaProfilerApi g_api;
-static LARGE_INTEGER g_qpc_frequency;
+static double g_qpc_ms;
 static CRITICAL_SECTION g_lock;
 static int g_initialized;
 static int g_recording;
@@ -164,16 +149,13 @@ static uint32_t g_thread_count;
 static LpMethodMeta g_method_meta[LP_METHOD_META_CAP];
 static uint16_t g_method_hash[LP_METHOD_HASH_CAP];
 static uint32_t g_method_meta_count;
+static LpMethodMeta *g_method_by_id[COCOS_DEBUG_IPC_METHOD_DICT_CAP + 1];
 
 /* Handed out to each protected call so its leave can prove the depth it
    recorded is still the one on top (the shadow stacks can be wiped wholesale
    between enter and leave, e.g. by a viewer restart command). */
 static uint32_t g_pcall_token = 1u;
 static uint32_t g_vm_method_id;
-
-static LpNameCache g_name_cache[LP_NAME_CACHE_CAP];
-static uint16_t g_name_cache_hash[LP_NAME_CACHE_HASH];
-static uint32_t g_name_cache_count;
 
 static LpFrameState g_frame;
 
@@ -186,6 +168,17 @@ static uint64_t g_pending_outside_qpc;
 /* method_id -> out->methods index + 1, valid during frame_end merge only
    (frame_end holds g_lock). Avoids the O(accs x out_methods) linear merge. */
 static uint16_t g_merge_method_slot[COCOS_DEBUG_IPC_METHOD_DICT_CAP + 1];
+
+static void lp_install_thread_hook(lua_State *L, int enable);
+
+static int lp_vm_access_allowed(void) {
+    return !g_api.on_owner_thread || g_api.on_owner_thread();
+}
+
+static int lp_vm_callback_allowed(lua_State *L) {
+    return g_initialized && g_recording && L && lp_vm_access_allowed() &&
+           !TlsGetValue(g_tls_guard);
+}
 
 static uint64_t lp_now(void) {
     LARGE_INTEGER qpc;
@@ -222,6 +215,16 @@ static uint32_t lp_hash_pointer(const void *p) {
     return (uint32_t)(v * 2654435761u);
 }
 
+static uint64_t lp_hash_identity(const char *source, const char *name) {
+    uint64_t hash = 14695981039346656037ULL;
+    const unsigned char *p = (const unsigned char *)(source ? source : "");
+    while (*p) hash = (hash ^ *p++) * 1099511628211ULL;
+    hash *= 1099511628211ULL;
+    p = (const unsigned char *)(name ? name : "");
+    while (*p) hash = (hash ^ *p++) * 1099511628211ULL;
+    return hash;
+}
+
 static int lp_source_is_internal(const char *source) {
     if (!source) return 0;
     return strstr(source, "cocos_debug_performance") != NULL ||
@@ -237,8 +240,16 @@ static void lp_teardown_thread(LpThread *thread) {
         DeleteCriticalSection(&thread->lock);
         thread->lock_ready = 0;
     }
+    if (thread->storage) free(thread->storage->accs);
     free(thread->storage);
     thread->storage = NULL;
+}
+
+static void lp_reset_local_methods(LpThread *thread) {
+    uint32_t i;
+    for (i = 0; i < thread->acc_count; i++)
+        thread->storage->acc_slot[thread->storage->accs[i].method_id] = 0;
+    thread->acc_count = 0;
 }
 
 static int lp_setup_thread(LpThread *thread) {
@@ -275,31 +286,71 @@ static LpThread *lp_find_thread_locked(lua_State *L) {
     return NULL;
 }
 
+static int lp_track_thread_locked(lua_State *L, uint32_t id) {
+    LPVOID guard;
+    int result;
+    if (!g_api.track_thread) return 1;
+    guard = TlsGetValue(g_tls_guard);
+    TlsSetValue(g_tls_guard, (LPVOID)1);
+    result = g_api.track_thread(L, id);
+    TlsSetValue(g_tls_guard, guard);
+    return result;
+}
+
 static LpThread *lp_add_thread_locked(lua_State *L) {
     LpThread *thread;
     uint32_t start;
     uint32_t i;
     if (!L) return NULL;
     thread = lp_find_thread_locked(L);
-    if (thread) return thread;
-    if (g_thread_count >= COCOS_DEBUG_LUA_PROFILER_THREAD_CAP) {
+    if (thread) {
+        /* lua_newthread may reuse an address before the next frame sweep.
+           Keep already collected samples, but discard the old VM's stack. */
+        if (g_api.thread_alive && !g_api.thread_alive(L, thread->id)) {
+            thread->running = thread->paused = thread->resume_depth = 0;
+            thread->stack_top = thread->overflow_depth = thread->c_api_depth = 0;
+            thread->pcall_depth = 0;
+            thread->suspended_parent_id = 0;
+            thread->last_account_qpc = 0;
+            thread->outside_open = thread->busy_open = 0;
+            thread->open_line = 0;
+            memset(g_stacks[thread->id - 1], 0, sizeof(g_stacks[0]));
+            if (!lp_track_thread_locked(L, thread->id)) return NULL;
+            lp_install_thread_hook(L, 1);
+        }
+        return thread;
+    }
+    for (i = 0; i < g_thread_count; i++)
+        if (!g_threads[i].L) break;
+    if (i >= COCOS_DEBUG_LUA_PROFILER_THREAD_CAP) {
         lp_or_flag(COCOS_DEBUG_IPC_FRAME_THREAD_LIMITED);
         return NULL;
     }
-    thread = &g_threads[g_thread_count];
-    memset(thread, 0, sizeof(*thread));
+    thread = &g_threads[i];
+    {
+        uint32_t id = i + 1;
+        if (i == g_thread_count) g_thread_count++;
+        memset(thread, 0, sizeof(*thread));
+        thread->id = id;
+    }
     if (!lp_setup_thread(thread)) {
         lp_or_flag(COCOS_DEBUG_IPC_FRAME_THREAD_LIMITED);
         return NULL;
     }
     thread->L = L;
-    thread->id = g_thread_count + 1;
+    if (!lp_track_thread_locked(L, thread->id)) {
+        lp_teardown_thread(thread);
+        memset(thread, 0, sizeof(*thread));
+        return NULL;
+    }
     start = lp_hash_pointer(L) % LP_THREAD_HASH_CAP;
     for (i = 0; i < LP_THREAD_HASH_CAP; i++) {
         uint32_t slot = (start + i) % LP_THREAD_HASH_CAP;
         if (!g_thread_hash[slot]) {
-            g_thread_hash[slot] = (uint16_t)(g_thread_count + 1);
-            g_thread_count++;
+            g_thread_hash[slot] = (uint16_t)thread->id;
+            /* Existing coroutines are discovered on their first resume/call,
+               without walking private GC objects or changing GC behavior. */
+            lp_install_thread_hook(L, 1);
             return thread;
         }
     }
@@ -307,6 +358,33 @@ static LpThread *lp_add_thread_locked(lua_State *L) {
     memset(thread, 0, sizeof(*thread));
     lp_or_flag(COCOS_DEBUG_IPC_FRAME_THREAD_LIMITED);
     return NULL;
+}
+
+/* Only called between frame windows. Collected coroutines keep neither a
+   dangling lua_State pointer nor a permanently occupied profiler slot. */
+static uint64_t lp_prune_threads_locked(void) {
+    uint32_t i;
+    uint64_t outside = 0;
+    if (!g_api.thread_alive || !lp_vm_access_allowed()) return 0;
+    memset(g_thread_hash, 0, sizeof(g_thread_hash));
+    for (i = 0; i < g_thread_count; i++) {
+        LpThread *thread = &g_threads[i];
+        uint32_t slot;
+        if (!thread->L) continue;
+        if (!g_api.thread_alive(thread->L, thread->id)) {
+            outside += thread->outside_qpc;
+            lp_teardown_thread(thread);
+            memset(thread, 0, sizeof(*thread));
+            memset(g_stacks[i], 0, sizeof(g_stacks[i]));
+            continue;
+        }
+        slot = lp_hash_pointer(thread->L) % LP_THREAD_HASH_CAP;
+        while (g_thread_hash[slot]) slot = (slot + 1) % LP_THREAD_HASH_CAP;
+        g_thread_hash[slot] = (uint16_t)thread->id;
+    }
+    while (g_thread_count && !g_threads[g_thread_count - 1].L)
+        g_thread_count--;
+    return outside;
 }
 
 /* An anonymous C function (lua_pushcclosure of a C function Lua never gave a
@@ -324,7 +402,8 @@ static int lp_is_anonymous_c(lua_Debug *ar) {
 
 static void lp_make_method_key(lua_Debug *ar, char *out, size_t cap,
                                uint16_t *kind, uint16_t *flags,
-                               uint32_t caller_method_id) {
+                               uint32_t caller_method_id,
+                               const void *c_function) {
     const char *source = ar && ar->short_src ? ar->short_src : "?";
     const char *name = ar && ar->name ? ar->name : "<anonymous>";
     const char *what = ar && ar->what ? ar->what : "Lua";
@@ -333,115 +412,34 @@ static void lp_make_method_key(lua_Debug *ar, char *out, size_t cap,
     if (strcmp(what, "C") == 0) {
         *kind = COCOS_DEBUG_IPC_LUA_METHOD_C;
         if (lp_is_anonymous_c(ar) && caller_method_id)
-            _snprintf(out, cap, "[C]:<anonymous>@%u", caller_method_id);
+            _snprintf(out, cap, "[C]:<anonymous>@%u#%p", caller_method_id, c_function);
         else
-            _snprintf(out, cap, "[C]:%s", name);
+            _snprintf(out, cap, "[C]:%.220s#%p", name, c_function);
         return;
     }
     *kind = strcmp(what, "main") == 0
         ? COCOS_DEBUG_IPC_LUA_METHOD_MAIN : COCOS_DEBUG_IPC_LUA_METHOD_LUA;
     if (source[0] == '@') source++;
-    _snprintf(out, cap, "%s:%d:%s:%s",
-              source, ar ? ar->linedefined : 0, what, name);
-}
-
-static void lp_copy_head(char *dst, size_t cap, const char *src) {
-    size_t i = 0;
-    if (!dst || cap == 0) return;
-    if (src) {
-        for (; i + 1 < cap && src[i]; i++)
-            dst[i] = src[i];
-    }
-    dst[i] = 0;
-}
-
-static int lp_name_cache_lookup(lua_Debug *ar, uint32_t *method_id,
-                                uint16_t *kind, uint16_t *flags) {
-    uint32_t hash;
-    uint32_t start;
-    uint32_t i;
-    const void *source;
-    const void *name;
-    char what0;
-    if (!ar || !method_id) return 0;
-    source = ar->source;
-    name = ar->name;
-    what0 = ar->what && ar->what[0] ? ar->what[0] : 0;
-    hash = lp_hash_pointer(source) ^ lp_hash_pointer(name) ^
-           (uint32_t)ar->linedefined ^ ((uint32_t)(unsigned char)what0 << 16);
-    start = hash % LP_NAME_CACHE_HASH;
-    for (i = 0; i < LP_NAME_CACHE_HASH; i++) {
-        uint32_t slot = (start + i) % LP_NAME_CACHE_HASH;
-        uint16_t value = g_name_cache_hash[slot];
-        LpNameCache *entry;
-        if (!value) return 0;
-        entry = &g_name_cache[value - 1];
-        if (entry->source == source && entry->name == name &&
-            entry->linedefined == ar->linedefined && entry->what0 == what0) {
-            char source_head[16];
-            char name_head[16];
-            lp_copy_head(source_head, sizeof(source_head), (const char *)source);
-            lp_copy_head(name_head, sizeof(name_head), (const char *)name);
-            if (strcmp(entry->source_head, source_head) != 0 ||
-                strcmp(entry->name_head, name_head) != 0)
-                continue;
-            *method_id = entry->method_id;
-            *kind = entry->kind;
-            *flags = entry->flags;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static void lp_name_cache_store(lua_Debug *ar, uint32_t method_id,
-                                uint16_t kind, uint16_t flags) {
-    uint32_t hash;
-    uint32_t start;
-    uint32_t i;
-    if (!ar || !method_id || g_name_cache_count >= LP_NAME_CACHE_CAP) return;
-    hash = lp_hash_pointer(ar->source) ^ lp_hash_pointer(ar->name) ^
-           (uint32_t)ar->linedefined ^
-           ((uint32_t)(unsigned char)(ar->what && ar->what[0] ? ar->what[0] : 0) << 16);
-    start = hash % LP_NAME_CACHE_HASH;
-    for (i = 0; i < LP_NAME_CACHE_HASH; i++) {
-        uint32_t slot = (start + i) % LP_NAME_CACHE_HASH;
-        if (g_name_cache_hash[slot]) continue;
-        {
-            LpNameCache *entry = &g_name_cache[g_name_cache_count];
-            entry->source = ar->source;
-            entry->name = ar->name;
-            entry->linedefined = ar->linedefined;
-            entry->what0 = ar->what && ar->what[0] ? ar->what[0] : 0;
-            entry->method_id = method_id;
-            entry->kind = kind;
-            entry->flags = flags;
-            lp_copy_head(entry->source_head, sizeof(entry->source_head),
-                         (const char *)ar->source);
-            lp_copy_head(entry->name_head, sizeof(entry->name_head),
-                         (const char *)ar->name);
-            g_name_cache_hash[slot] = (uint16_t)(g_name_cache_count + 1);
-            g_name_cache_count++;
-        }
-        return;
+    {
+        /* short_src and display names can be truncated. Keep the full source
+           identity so different long paths/chunks cannot silently coalesce. */
+        uint64_t identity = lp_hash_identity(ar ? ar->source : source, name);
+        identity ^= (uint32_t)(ar ? ar->lastlinedefined : 0);
+        _snprintf(out, cap, "%s:%d:%s:%.128s#%08x%08x",
+                  source, ar ? ar->linedefined : 0, what, name,
+                  (uint32_t)(identity >> 32), (uint32_t)identity);
     }
 }
 
 static uint32_t lp_method_id_locked(lua_Debug *ar, uint16_t *kind,
                                     uint16_t *flags,
-                                    uint32_t caller_method_id) {
+                                    uint32_t caller_method_id,
+                                    const void *c_function) {
     char key[COCOS_DEBUG_IPC_METHOD_KEY];
     uint32_t hash;
     uint32_t start;
     uint32_t i;
-    uint32_t cached_id = 0;
-    /* The name cache keys on (source, name, linedefined, what) -- it cannot
-       tell two anonymous C calls from different call sites apart, and would
-       happily hand the first one's id to all of them. */
-    int anon_c = lp_is_anonymous_c(ar);
-    if (!anon_c && lp_name_cache_lookup(ar, &cached_id, kind, flags))
-        return cached_id;
-    lp_make_method_key(ar, key, sizeof(key), kind, flags, caller_method_id);
+    lp_make_method_key(ar, key, sizeof(key), kind, flags, caller_method_id, c_function);
     key[sizeof(key) - 1] = 0;
     hash = lp_hash_bytes(key);
     start = hash % LP_METHOD_HASH_CAP;
@@ -454,15 +452,12 @@ static uint32_t lp_method_id_locked(lua_Debug *ar, uint16_t *kind,
                 strncmp(meta->key, key, sizeof(meta->key)) == 0) {
                 *kind = meta->kind;
                 *flags = meta->flags;
-                if (!anon_c)
-                    lp_name_cache_store(ar, meta->method_id, meta->kind,
-                                        meta->flags);
                 return meta->method_id;
             }
             continue;
         }
         if (g_method_meta_count >= LP_METHOD_META_CAP) {
-            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL);
             return 0;
         }
         {
@@ -476,19 +471,43 @@ static uint32_t lp_method_id_locked(lua_Debug *ar, uint16_t *kind,
                 ? g_api.intern_method(meta->key) : g_method_meta_count + 1;
             if (!meta->method_id ||
                 meta->method_id > COCOS_DEBUG_IPC_METHOD_DICT_CAP) {
-                lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+                lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL);
                 return 0;
             }
             g_method_hash[slot] = (uint16_t)(g_method_meta_count + 1);
             g_method_meta_count++;
-            if (!anon_c)
-                lp_name_cache_store(ar, meta->method_id, meta->kind,
-                                    meta->flags);
+            g_method_by_id[meta->method_id] = meta;
             return meta->method_id;
         }
     }
-    lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+    lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL);
     return 0;
+}
+
+static uint32_t lp_resolve_method_locked(lua_State *L, lua_Debug *ar,
+                                         uint32_t caller_method_id,
+                                         uint16_t *kind, uint16_t *flags) {
+    const void *c_function = NULL;
+    uint32_t id = g_api.lookup_function
+        ? g_api.lookup_function(L, ar, caller_method_id, &c_function) : 0;
+    if (id && id <= COCOS_DEBUG_IPC_METHOD_DICT_CAP && g_method_by_id[id]) {
+        *kind = g_method_by_id[id]->kind;
+        *flags = g_method_by_id[id]->flags;
+        return id;
+    }
+    if (!g_api.getinfo(L, "nS", ar)) {
+        lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_UNRESOLVED);
+        return 0;
+    }
+    id = lp_method_id_locked(ar, kind, flags, caller_method_id, c_function);
+    if (id && g_api.cache_function) {
+        LPVOID guard = TlsGetValue(g_tls_guard);
+        TlsSetValue(g_tls_guard, (LPVOID)1);
+        g_api.cache_function(L, ar, id,
+                             lp_is_anonymous_c(ar) ? caller_method_id + 1 : 0);
+        TlsSetValue(g_tls_guard, guard);
+    }
+    return id;
 }
 
 static uint32_t lp_intern_key_locked(const char *key_in, uint16_t kind,
@@ -513,7 +532,7 @@ static uint32_t lp_intern_key_locked(const char *key_in, uint16_t kind,
             continue;
         }
         if (g_method_meta_count >= LP_METHOD_META_CAP) {
-            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL);
             return 0;
         }
         {
@@ -527,15 +546,16 @@ static uint32_t lp_intern_key_locked(const char *key_in, uint16_t kind,
                 ? g_api.intern_method(meta->key) : g_method_meta_count + 1;
             if (!meta->method_id ||
                 meta->method_id > COCOS_DEBUG_IPC_METHOD_DICT_CAP) {
-                lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+                lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL);
                 return 0;
             }
             g_method_hash[slot] = (uint16_t)(g_method_meta_count + 1);
             g_method_meta_count++;
+            g_method_by_id[meta->method_id] = meta;
             return meta->method_id;
         }
     }
-    lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+    lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL);
     return 0;
 }
 
@@ -546,7 +566,7 @@ static uint32_t lp_vm_method_id_locked(void) {
     if (g_api.intern_method) {
         g_vm_method_id = lp_intern_key_locked(
             "[C]:<vm>", COCOS_DEBUG_IPC_LUA_METHOD_C, 0);
-        if (g_vm_method_id) return g_vm_method_id;
+        return g_vm_method_id;
     }
     g_vm_method_id = COCOS_DEBUG_IPC_METHOD_DICT_CAP;
     return g_vm_method_id;
@@ -554,36 +574,51 @@ static uint32_t lp_vm_method_id_locked(void) {
 
 static LpLocalAcc *lp_touch_local(LpThread *thread, uint32_t method_id,
                                   uint16_t kind, uint16_t flags) {
-    uint32_t start;
-    uint32_t i;
+    uint16_t value;
     LpLocalAcc *acc;
     if (!thread || !thread->storage || !method_id) return NULL;
-    /* method_id is dense (1..dict cap): multiply-shift spreads it evenly. */
-    start = (method_id * 2654435761u) >> 22;
-    for (i = 0; i < LP_LOCAL_ACC_HASH; i++) {
-        uint32_t slot = (start + i) & (LP_LOCAL_ACC_HASH - 1);
-        uint16_t value = thread->storage->acc_hash[slot];
-        if (!value) break;
-        if (thread->storage->accs[value - 1].method_id == method_id)
-            return &thread->storage->accs[value - 1];
-    }
-    if (thread->acc_count >= LP_LOCAL_ACC_CAP) {
-        lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+    if (method_id > LP_LOCAL_ACC_CAP) {
+        lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_UNRESOLVED);
         return NULL;
+    }
+    value = thread->storage->acc_slot[method_id];
+    if (value) return &thread->storage->accs[value - 1];
+    if (thread->acc_count == thread->storage->acc_capacity) {
+        uint32_t capacity = thread->storage->acc_capacity
+            ? thread->storage->acc_capacity * 2 : 64;
+        LpLocalAcc *grown;
+        if (capacity > LP_LOCAL_ACC_CAP) capacity = LP_LOCAL_ACC_CAP;
+        grown = (LpLocalAcc *)realloc(thread->storage->accs,
+                                      capacity * sizeof(*grown));
+        if (!grown) {
+            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_STORAGE_FAILED);
+            return NULL;
+        }
+        thread->storage->accs = grown;
+        thread->storage->acc_capacity = capacity;
     }
     acc = &thread->storage->accs[thread->acc_count++];
     memset(acc, 0, sizeof(*acc));
     acc->method_id = method_id;
     acc->kind = kind;
     acc->flags = flags;
-    for (i = 0; i < LP_LOCAL_ACC_HASH; i++) {
-        uint32_t slot = (start + i) & (LP_LOCAL_ACC_HASH - 1);
-        if (!thread->storage->acc_hash[slot]) {
-            thread->storage->acc_hash[slot] = (uint16_t)thread->acc_count;
-            break;
-        }
-    }
+    thread->storage->acc_slot[method_id] = (uint16_t)thread->acc_count;
     return acc;
+}
+
+static void lp_settle_entry_locked(LpThread *thread, LpStackEntry *entry,
+                                   int completed) {
+    LpLocalAcc *acc;
+    uint64_t inclusive;
+    if (!g_frame.active) return;
+    inclusive = thread->logical_qpc - entry->frame_logical_start;
+    acc = lp_touch_local(thread, entry->method_id, entry->kind, entry->flags);
+    if (!acc) return;
+    acc->inclusive_qpc += inclusive;
+    if (inclusive > acc->max_inclusive_qpc) acc->max_inclusive_qpc = inclusive;
+    if (entry->frame_self_qpc > acc->max_self_qpc)
+        acc->max_self_qpc = entry->frame_self_qpc;
+    if (completed) acc->calls_completed++;
 }
 
 /* Discard shadow frames Lua has already dropped without emitting RET hooks.
@@ -599,6 +634,11 @@ static void lp_drop_frames_locked(LpThread *thread, int target_top) {
     if (target_top < 0) target_top = 0;
     old_top = thread->stack_top;
     if (target_top >= old_top) return;
+    {
+        int i;
+        for (i = target_top; i < old_top; i++)
+            lp_settle_entry_locked(thread, &g_stacks[thread->id - 1][i], 0);
+    }
     memset(&g_stacks[thread->id - 1][target_top], 0,
            (size_t)(old_top - target_top) * sizeof(LpStackEntry));
     thread->stack_top = target_top;
@@ -617,7 +657,7 @@ static void lp_rebuild_stack_locked(LpThread *thread) {
     if (count == COCOS_DEBUG_LUA_PROFILER_STACK_CAP) {
         lua_Debug extra;
         if (g_api.getstack(thread->L, count, &extra))
-            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_STACK_LIMITED);
     }
     uint32_t caller_method_id = 0;
     for (level = count - 1; level >= 0; level--) {
@@ -625,9 +665,8 @@ static void lp_rebuild_stack_locked(LpThread *thread) {
         uint16_t flags = 0;
         uint32_t method_id = 0;
         LpStackEntry *entry;
-        if (g_api.getinfo(thread->L, "nS", &frames[level]))
-            method_id = lp_method_id_locked(&frames[level], &kind, &flags,
-                                            caller_method_id);
+        method_id = lp_resolve_method_locked(thread->L, &frames[level],
+                                             caller_method_id, &kind, &flags);
         /* Outermost first, so the frame just built is the caller of the next
            one -- which is what an anonymous C entry needs to be split by. */
         caller_method_id = method_id;
@@ -673,21 +712,18 @@ static int lp_thread_in_lua(const LpThread *thread) {
            (thread->running || thread->c_api_depth > 0);
 }
 
-static void lp_add_self_locked(LpThread *thread, uint32_t method_id,
+static LpLocalAcc *lp_add_self_locked(LpThread *thread, uint32_t method_id,
                                uint16_t kind, uint16_t flags, uint64_t delta) {
     LpLocalAcc *acc;
-    if (!thread || !delta) return;
+    if (!thread || !delta) return NULL;
     if (kind == COCOS_DEBUG_IPC_LUA_METHOD_C)
         thread->c_qpc += delta;
     else
         thread->script_qpc += delta;
-    if (!method_id) {
-        lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
-        return;
-    }
     acc = lp_touch_local(thread, method_id, kind, flags);
     if (acc)
         acc->self_qpc += delta;
+    return acc;
 }
 
 static void lp_account_until_locked(LpThread *thread, uint64_t now) {
@@ -696,11 +732,12 @@ static void lp_account_until_locked(LpThread *thread, uint64_t now) {
     LpStackEntry *top;
     if (g_suspend_depth > 0 || !thread) return;
     if (!g_frame.active) {
-        if (!lp_thread_in_lua(thread)) return;
+        if (!thread->outside_open) return;
         start = thread->outside_last_qpc;
-        if (!start) start = now;
-        if (now > start) thread->outside_qpc += now - start;
-        thread->outside_last_qpc = now;
+        if (now > start) {
+            thread->outside_qpc += now - start;
+            thread->outside_last_qpc = now;
+        }
         return;
     }
     if (!lp_thread_in_lua(thread)) return;
@@ -708,6 +745,7 @@ static void lp_account_until_locked(LpThread *thread, uint64_t now) {
         ? thread->last_account_qpc : g_frame.begin_qpc;
     if (now <= start) return;
     delta = now - start;
+    thread->last_account_qpc = now;
     thread->logical_qpc += delta;
     if (thread->open_line && thread->storage &&
         thread->open_line <= LP_LOCAL_LINE_CAP)
@@ -720,8 +758,14 @@ static void lp_account_until_locked(LpThread *thread, uint64_t now) {
         return;
     }
     if (thread->c_api_depth > 0) {
-        lp_add_self_locked(thread, lp_vm_method_id_locked(),
-                           COCOS_DEBUG_IPC_LUA_METHOD_C, 0, delta);
+        LpLocalAcc *acc = lp_add_self_locked(thread, g_vm_method_id,
+                                             COCOS_DEBUG_IPC_LUA_METHOD_C, 0, delta);
+        if (acc) {
+            /* VM is a synthetic bucket with no nested calls of its own. */
+            acc->inclusive_qpc += delta;
+            if (delta > acc->max_self_qpc) acc->max_self_qpc = delta;
+            if (delta > acc->max_inclusive_qpc) acc->max_inclusive_qpc = delta;
+        }
         return;
     }
     lp_or_flag(COCOS_DEBUG_IPC_FRAME_STACK_DESYNC);
@@ -746,19 +790,12 @@ static void lp_sync_busy_locked(LpThread *thread, uint64_t now) {
 }
 
 static void lp_arm_account_locked(LpThread *thread, uint64_t now) {
+    int active;
     if (!thread) return;
-    if (!lp_thread_in_lua(thread)) {
-        thread->last_account_qpc = 0;
-        lp_sync_busy_locked(thread, now);
-        return;
-    }
-    if (g_frame.active && g_suspend_depth <= 0) {
-        thread->last_account_qpc = now;
-        thread->outside_last_qpc = 0;
-    } else {
-        thread->last_account_qpc = 0;
-        thread->outside_last_qpc = now;
-    }
+    active = lp_thread_in_lua(thread) && g_suspend_depth == 0;
+    thread->last_account_qpc = (active && g_frame.active) ? now : 0;
+    thread->outside_open = active && !g_frame.active;
+    if (thread->outside_open) thread->outside_last_qpc = now;
     lp_sync_busy_locked(thread, now);
 }
 
@@ -801,20 +838,18 @@ static void lp_sample_line_local(lua_State *L, lua_Debug *ar, LpThread *thread) 
         return;
     source = ar->source && ar->source[0] ? ar->source : ar->short_src;
     if (!source || !source[0] || lp_source_is_internal(source)) return;
-    /* Intern ar->short_src, never the raw chunk.  ar->source is the whole
-       file -- or, for a chunk handed to loadstring, the whole script text --
-       and a key longer than the dictionary's fixed key field could not be
-       matched against its own stored copy, so interning it burned a fresh
-       dictionary slot on *every sample* until the process-global dictionary
-       (4096 entries, never cleared) was full and new methods all got
-       method_id 0.  short_src is capped at LUA_IDSIZE and still names the
-       file well enough for the line view. */
+    /* Intern the short display source, not the complete loadstring text. */
     {
         char source_key[COCOS_DEBUG_IPC_METHOD_KEY];
         _snprintf(source_key, sizeof(source_key), "@src:%s",
                   ar->short_src[0] ? ar->short_src : source);
         source_key[sizeof(source_key) - 1] = 0;
         source_id = g_api.intern_method ? g_api.intern_method(source_key) : 0;
+    }
+    if (!source_id) {
+        thread->open_line = 0;
+        lp_or_flag(COCOS_DEBUG_IPC_FRAME_LINE_LIMITED);
+        return;
     }
     top = lp_top_entry(thread);
     if (top) function_id = top->method_id;
@@ -868,47 +903,37 @@ static void lp_profile_hook(lua_State *L, lua_Debug *ar) {
     uint32_t event_method = 0;
     uint16_t kind = COCOS_DEBUG_IPC_LUA_METHOD_LUA;
     uint16_t flags = 0;
-    int was_running;
     int is_call;
-    int got_info = 0;
 
-    if (!g_recording || !g_initialized || !ar ||
-        g_tls_guard == TLS_OUT_OF_INDEXES)
-        return;
-    if (TlsGetValue(g_tls_guard)) return;
+    if (!ar || !lp_vm_callback_allowed(L)) return;
     TlsSetValue(g_tls_guard, (LPVOID)1);
 
-    is_call = (g_suspend_depth <= 0 && ar->event == LUA_HOOKCALL);
-    if (is_call && g_api.getinfo)
-        got_info = g_api.getinfo(L, "nS", ar);
-
     entry_qpc = lp_now();
+    is_call = (g_suspend_depth <= 0 && ar->event == LUA_HOOKCALL);
     os_thread = GetCurrentThreadId();
 
     EnterCriticalSection(&g_lock);
-    thread = lp_find_thread_locked(L);
-    if (!thread) thread = lp_add_thread_locked(L);
+    thread = g_recording ? lp_find_thread_locked(L) : NULL;
+    if (!thread && g_recording) thread = lp_add_thread_locked(L);
     if (!thread) {
         LeaveCriticalSection(&g_lock);
         TlsSetValue(g_tls_guard, NULL);
         return;
     }
-    if (is_call && got_info) {
+    EnterCriticalSection(&thread->lock);
+    if (is_call) {
         /* Qualify an anonymous C callee with whoever is calling it, so the
            cost lands on the Lua function that drove it. */
         uint32_t caller_method_id = 0;
         LpStackEntry *caller_top = lp_top_entry(thread);
         if (caller_top) caller_method_id = caller_top->method_id;
-        event_method = lp_method_id_locked(ar, &kind, &flags, caller_method_id);
+        event_method = lp_resolve_method_locked(L, ar, caller_method_id,
+                                                &kind, &flags);
     }
-    LeaveCriticalSection(&g_lock);
-
-    EnterCriticalSection(&thread->lock);
     if (thread->running && thread->owner_os_thread &&
         thread->owner_os_thread != os_thread)
         lp_or_flag(COCOS_DEBUG_IPC_FRAME_STATE_CONCURRENT);
     thread->owner_os_thread = os_thread;
-    was_running = thread->running;
     lp_account_until_locked(thread, entry_qpc);
     if (g_frame.active) {
         thread->hook_events++;
@@ -916,15 +941,7 @@ static void lp_profile_hook(lua_State *L, lua_Debug *ar) {
     }
 
     if (is_call) {
-        /* A call that finds the thread idle starts a fresh logical run, so
-           the clock baseline is reset here -- *before* the new frame latches
-           it.  Resetting at the end of the hook (as this used to) left the
-           previous run's accumulated logical time sitting in logical_qpc, so
-           every root call after the first in a frame stored a stale
-           frame_logical_start and its inclusive collapsed to 0 whenever the
-           new run was shorter than the stale value. */
-        if (!was_running && g_frame.active)
-            thread->logical_qpc = 0;
+        /* One monotonic logical clock per frame, shared by every root call. */
         if (thread->stack_top < COCOS_DEBUG_LUA_PROFILER_STACK_CAP) {
             entry = &g_stacks[thread->id - 1][thread->stack_top++];
             memset(entry, 0, sizeof(*entry));
@@ -938,7 +955,7 @@ static void lp_profile_hook(lua_State *L, lua_Debug *ar) {
             }
         } else {
             thread->overflow_depth++;
-            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_STACK_LIMITED);
         }
         thread->running = 1;
         lp_emit_locked(COCOS_DEBUG_IPC_LUA_EVENT_CALL, thread, event_method,
@@ -949,23 +966,9 @@ static void lp_profile_hook(lua_State *L, lua_Debug *ar) {
         if (thread->overflow_depth > 0) {
             thread->overflow_depth--;
         } else if (thread->stack_top > 0) {
-            uint64_t inclusive;
             entry = &g_stacks[thread->id - 1][thread->stack_top - 1];
             event_method = entry->method_id;
-            if (g_frame.active) {
-                inclusive = thread->logical_qpc >= entry->frame_logical_start
-                    ? thread->logical_qpc - entry->frame_logical_start : 0;
-                acc = lp_touch_local(thread, entry->method_id,
-                                     entry->kind, entry->flags);
-                if (acc) {
-                    acc->inclusive_qpc += inclusive;
-                    if (inclusive > acc->max_inclusive_qpc)
-                        acc->max_inclusive_qpc = inclusive;
-                    if (entry->frame_self_qpc > acc->max_self_qpc)
-                        acc->max_self_qpc = entry->frame_self_qpc;
-                    acc->calls_completed++;
-                }
-            }
+            lp_settle_entry_locked(thread, entry, 1);
             memset(entry, 0, sizeof(*entry));
             thread->stack_top--;
         } else {
@@ -983,12 +986,12 @@ static void lp_profile_hook(lua_State *L, lua_Debug *ar) {
         lp_sample_line_local(L, ar, thread);
     }
 
-    if (g_line_capture || g_trace_enabled)
-        exit_qpc = lp_now();
-    else
-        exit_qpc = entry_qpc;
+    /* Arm after the hook work so profiler bookkeeping is not charged to the
+       next Lua method slice. */
+    exit_qpc = lp_now();
     lp_arm_account_locked(thread, exit_qpc);
     LeaveCriticalSection(&thread->lock);
+    LeaveCriticalSection(&g_lock);
     TlsSetValue(g_tls_guard, NULL);
 }
 
@@ -1011,90 +1014,112 @@ static void lp_install_thread_hook(lua_State *L, int enable) {
 
 static uint64_t lp_union_thread_intervals(uint64_t frame_end) {
     uint32_t index[COCOS_DEBUG_LUA_PROFILER_THREAD_CAP];
+    uint32_t heap[COCOS_DEBUG_LUA_PROFILER_THREAD_CAP];
+    uint32_t heap_size = 0;
     uint64_t total = 0;
     uint64_t begin = 0;
     uint64_t end = 0;
     uint32_t i;
     if (!g_thread_count) return 0;
     memset(index, 0, g_thread_count * sizeof(uint32_t));
-    for (;;) {
-        int best = -1;
-        uint64_t best_begin = ~(uint64_t)0;
-        for (i = 0; i < g_thread_count; i++) {
-            LpThread *thread = &g_threads[i];
-            LpInterval *interval;
-            if (!thread->storage || index[i] >= thread->interval_count)
-                continue;
-            interval = &thread->storage->intervals[index[i]];
-            if (best < 0 || interval->begin < best_begin) {
-                best = (int)i;
-                best_begin = interval->begin;
-            }
+    for (i = 0; i < g_thread_count; i++) {
+        uint32_t pos;
+        if (!g_threads[i].storage || !g_threads[i].interval_count) continue;
+        pos = heap_size++;
+        while (pos > 0) {
+            uint32_t parent = (pos - 1) / 2;
+            if (g_threads[heap[parent]].storage->intervals[index[heap[parent]]].begin
+                <= g_threads[i].storage->intervals[0].begin) break;
+            heap[pos] = heap[parent];
+            pos = parent;
         }
-        if (best < 0) break;
-        {
-            LpInterval *current = &g_threads[best].storage->intervals[index[best]];
-            uint64_t current_end = current->end > frame_end ? frame_end : current->end;
-            index[best]++;
-            if (current_end <= current->begin) continue;
-            if (!begin) {
-                begin = current->begin;
-                end = current_end;
-            } else if (current->begin <= end) {
-                if (current_end > end) end = current_end;
-            } else {
-                total += end - begin;
-                begin = current->begin;
-                end = current_end;
-            }
+        heap[pos] = i;
+    }
+    while (heap_size > 0) {
+        uint32_t best = heap[0];
+        LpThread *thread = &g_threads[best];
+        LpInterval *current = &thread->storage->intervals[index[best]];
+        uint64_t current_begin = current->begin;
+        uint64_t current_end = current->end > frame_end ? frame_end : current->end;
+        uint32_t pos = 0;
+
+        index[best]++;
+        if (index[best] == thread->interval_count)
+            heap[0] = heap[--heap_size];
+        while (pos < heap_size) {
+            uint32_t child = pos * 2 + 1;
+            uint32_t item = heap[pos];
+            if (child >= heap_size) break;
+            if (child + 1 < heap_size &&
+                g_threads[heap[child + 1]].storage->intervals[index[heap[child + 1]]].begin <
+                g_threads[heap[child]].storage->intervals[index[heap[child]]].begin)
+                child++;
+            if (g_threads[item].storage->intervals[index[item]].begin <=
+                g_threads[heap[child]].storage->intervals[index[heap[child]]].begin)
+                break;
+            heap[pos] = heap[child];
+            heap[child] = item;
+            pos = child;
+        }
+        if (current_end <= current_begin) continue;
+        if (begin == end) {
+            begin = current_begin;
+            end = current_end;
+        } else if (current_begin <= end) {
+            if (current_end > end) end = current_end;
+        } else {
+            total += end - begin;
+            begin = current_begin;
+            end = current_end;
         }
     }
-    if (begin) total += end - begin;
+    total += end - begin;
     return total;
 }
 
 static double lp_qpc_to_ms(uint64_t value) {
-    if (!g_qpc_frequency.QuadPart) return 0.0;
-    return (double)value * 1000.0 / (double)g_qpc_frequency.QuadPart;
+    return (double)value * g_qpc_ms;
 }
 
-static void lp_merge_method(CocosDebugLuaProfilerFrame *out, const LpLocalAcc *src) {
+static int lp_merge_method(CocosDebugLuaProfilerFrame *out, const LpLocalAcc *src) {
     CocosDebugIpcMethodSample *dst;
-    if (!out || !src || !src->method_id) return;
-    if (src->method_id <= COCOS_DEBUG_IPC_METHOD_DICT_CAP) {
-        uint32_t slot = g_merge_method_slot[src->method_id];
-        if (slot) {
-            dst = &out->methods[slot - 1];
-            dst->self_ms += (float)lp_qpc_to_ms(src->self_qpc);
-            dst->inclusive_ms += (float)lp_qpc_to_ms(src->inclusive_qpc);
-            if ((float)lp_qpc_to_ms(src->max_self_qpc) > dst->max_self_ms)
-                dst->max_self_ms = (float)lp_qpc_to_ms(src->max_self_qpc);
-            if ((float)lp_qpc_to_ms(src->max_inclusive_qpc) > dst->max_inclusive_ms)
-                dst->max_inclusive_ms = (float)lp_qpc_to_ms(src->max_inclusive_qpc);
-            dst->calls_started += src->calls_started;
-            dst->calls_completed += src->calls_completed;
-            dst->active_at_end += src->active_at_end;
-            return;
+    uint32_t slot = g_merge_method_slot[src->method_id];
+    float max_self, max_inclusive;
+    if (slot) {
+        dst = &out->methods[slot - 1];
+    } else {
+        if (out->method_count >= COCOS_DEBUG_IPC_NAMED_METHOD_CAP) {
+            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_FRAME_FULL);
+            return 0;
         }
+        dst = &out->methods[out->method_count++];
+        memset(dst, 0, sizeof(*dst));
+        dst->method_id = src->method_id;
+        dst->kind = src->kind;
+        dst->flags = src->flags;
+        g_merge_method_slot[src->method_id] = (uint16_t)out->method_count;
     }
-    if (out->method_count >= COCOS_DEBUG_IPC_METHOD_CAP) {
-        lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
-        return;
-    }
+    dst->self_ms += (float)lp_qpc_to_ms(src->self_qpc);
+    dst->inclusive_ms += (float)lp_qpc_to_ms(src->inclusive_qpc);
+    max_self = (float)lp_qpc_to_ms(src->max_self_qpc);
+    max_inclusive = (float)lp_qpc_to_ms(src->max_inclusive_qpc);
+    if (max_self > dst->max_self_ms) dst->max_self_ms = max_self;
+    if (max_inclusive > dst->max_inclusive_ms) dst->max_inclusive_ms = max_inclusive;
+    dst->calls_started += src->calls_started;
+    dst->calls_completed += src->calls_completed;
+    dst->active_at_end += src->active_at_end;
+    return 1;
+}
+
+static void lp_append_unattributed(CocosDebugLuaProfilerFrame *out, uint32_t id,
+                                   uint16_t kind, uint64_t qpc) {
+    CocosDebugIpcMethodSample *dst;
+    if (!qpc) return;
     dst = &out->methods[out->method_count++];
     memset(dst, 0, sizeof(*dst));
-    dst->method_id = src->method_id;
-    dst->kind = src->kind;
-    dst->flags = src->flags;
-    dst->self_ms = (float)lp_qpc_to_ms(src->self_qpc);
-    dst->inclusive_ms = (float)lp_qpc_to_ms(src->inclusive_qpc);
-    dst->max_self_ms = (float)lp_qpc_to_ms(src->max_self_qpc);
-    dst->max_inclusive_ms = (float)lp_qpc_to_ms(src->max_inclusive_qpc);
-    dst->calls_started = src->calls_started;
-    dst->calls_completed = src->calls_completed;
-    dst->active_at_end = src->active_at_end;
-    if (src->method_id <= COCOS_DEBUG_IPC_METHOD_DICT_CAP)
-        g_merge_method_slot[src->method_id] = (uint16_t)out->method_count;
+    dst->method_id = id;
+    dst->kind = kind;
+    dst->self_ms = dst->inclusive_ms = (float)lp_qpc_to_ms(qpc);
 }
 
 static void lp_merge_line(CocosDebugLuaProfilerFrame *out, const LpLineAcc *src) {
@@ -1123,13 +1148,17 @@ static void lp_merge_line(CocosDebugLuaProfilerFrame *out, const LpLineAcc *src)
 
 int cocos_debug_lua_profiler_init(const CocosDebugLuaProfilerApi *api) {
     if (!api || !api->sethook || !api->getinfo || !api->getstack) return 0;
+    if (!!api->track_thread != !!api->thread_alive) return 0;
     if (g_initialized) return 1;
     memset(&g_api, 0, sizeof(g_api));
     g_api = *api;
-    if (api->qpc_frequency)
-        g_qpc_frequency.QuadPart = (LONGLONG)api->qpc_frequency;
-    else
-        QueryPerformanceFrequency(&g_qpc_frequency);
+    if (api->qpc_frequency) {
+        g_qpc_ms = 1000.0 / (double)api->qpc_frequency;
+    } else {
+        LARGE_INTEGER frequency;
+        g_qpc_ms = QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0
+            ? 1000.0 / (double)frequency.QuadPart : 0.0;
+    }
     InitializeCriticalSection(&g_lock);
     g_tls_guard = TlsAlloc();
     if (g_tls_guard == TLS_OUT_OF_INDEXES) {
@@ -1147,6 +1176,10 @@ void cocos_debug_lua_profiler_shutdown(void) {
     EnterCriticalSection(&g_lock);
     lp_reset_all_threads();
     g_vm_method_id = 0;
+    memset(g_method_meta, 0, sizeof(g_method_meta));
+    memset(g_method_hash, 0, sizeof(g_method_hash));
+    memset(g_method_by_id, 0, sizeof(g_method_by_id));
+    g_method_meta_count = 0;
     LeaveCriticalSection(&g_lock);
     if (g_tls_guard != TLS_OUT_OF_INDEXES) {
         TlsFree(g_tls_guard);
@@ -1165,6 +1198,8 @@ void cocos_debug_lua_profiler_clear(void) {
     g_pending_outside_qpc = 0;
     for (i = 0; i < g_thread_count; i++) {
         LpThread *thread = &g_threads[i];
+        int si;
+        if (!thread->L) continue;
         EnterCriticalSection(&thread->lock);
         thread->logical_qpc = 0;
         thread->last_account_qpc = 0;
@@ -1172,18 +1207,20 @@ void cocos_debug_lua_profiler_clear(void) {
         thread->busy_open = 0;
         thread->script_qpc = 0;
         thread->c_qpc = 0;
-        thread->c_api_depth = 0;
-        thread->paused = 0;
         thread->outside_qpc = 0;
+        thread->outside_open = 0;
         thread->outside_last_qpc = 0;
         thread->open_line = 0;
         thread->hook_events = 0;
-        thread->acc_count = 0;
+        lp_reset_local_methods(thread);
         thread->interval_count = 0;
         thread->line_count = 0;
         if (thread->storage) {
             memset(thread->storage->line_hash, 0, sizeof(thread->storage->line_hash));
-            memset(thread->storage->acc_hash, 0, sizeof(thread->storage->acc_hash));
+        }
+        for (si = 0; si < thread->stack_top; si++) {
+            g_stacks[i][si].frame_logical_start = 0;
+            g_stacks[i][si].frame_self_qpc = 0;
         }
         LeaveCriticalSection(&thread->lock);
     }
@@ -1194,9 +1231,6 @@ void cocos_debug_lua_profiler_start(void) {
     if (!g_initialized || g_recording) return;
     EnterCriticalSection(&g_lock);
     lp_reset_all_threads();
-    memset(g_name_cache, 0, sizeof(g_name_cache));
-    memset(g_name_cache_hash, 0, sizeof(g_name_cache_hash));
-    g_name_cache_count = 0;
     memset(&g_frame, 0, sizeof(g_frame));
     g_pending_outside_qpc = 0;
     g_suspend_depth = 0;
@@ -1211,14 +1245,17 @@ void cocos_debug_lua_profiler_stop(void) {
     EnterCriticalSection(&g_lock);
     g_recording = 0;
     g_frame.active = 0;
-    for (i = 0; i < g_thread_count; i++)
-        lp_install_thread_hook(g_threads[i].L, 0);
+    if (lp_vm_access_allowed()) {
+        lp_prune_threads_locked();
+        for (i = 0; i < g_thread_count; i++)
+            lp_install_thread_hook(g_threads[i].L, 0);
+    }
     LeaveCriticalSection(&g_lock);
 }
 
 void cocos_debug_lua_profiler_register_thread(lua_State *L) {
     LpThread *thread;
-    if (!g_initialized || !L) return;
+    if (!lp_vm_callback_allowed(L)) return;
     EnterCriticalSection(&g_lock);
     thread = lp_add_thread_locked(L);
     if (thread && g_recording) {
@@ -1235,7 +1272,7 @@ void cocos_debug_lua_profiler_resume_enter(lua_State *L) {
     uint64_t start_qpc;
     LpThread *thread;
     DWORD os_thread;
-    if (!g_initialized || !g_recording || !L) return;
+    if (!lp_vm_callback_allowed(L)) return;
     trace_qpc = lp_now();
     os_thread = GetCurrentThreadId();
     EnterCriticalSection(&g_lock);
@@ -1245,7 +1282,7 @@ void cocos_debug_lua_profiler_resume_enter(lua_State *L) {
         LpThread *parent = NULL;
         for (i = 0; i < g_thread_count; i++) {
             LpThread *candidate = &g_threads[i];
-            if (candidate != thread && candidate->running &&
+            if (candidate->L && candidate != thread && lp_thread_in_lua(candidate) &&
                 candidate->owner_os_thread == os_thread) {
                 parent = candidate;
                 break;
@@ -1254,7 +1291,6 @@ void cocos_debug_lua_profiler_resume_enter(lua_State *L) {
         if (parent) {
             EnterCriticalSection(&parent->lock);
             lp_account_until_locked(parent, trace_qpc);
-            parent->running = 0;
             parent->paused = 1;
             lp_arm_account_locked(parent, trace_qpc);
             LeaveCriticalSection(&parent->lock);
@@ -1284,7 +1320,7 @@ void cocos_debug_lua_profiler_resume_enter(lua_State *L) {
 void cocos_debug_lua_profiler_resume_leave(lua_State *L, int status) {
     uint64_t now;
     LpThread *thread;
-    if (!g_initialized || !g_recording || !L) return;
+    if (!lp_vm_callback_allowed(L)) return;
     now = lp_now();
     EnterCriticalSection(&g_lock);
     thread = lp_find_thread_locked(L);
@@ -1296,6 +1332,7 @@ void cocos_debug_lua_profiler_resume_leave(lua_State *L, int status) {
         if (thread->resume_depth > 0) thread->resume_depth--;
         if (thread->c_api_depth > 0) thread->c_api_depth--;
         thread->running = 0;
+        thread->paused = 1;
         /* A coroutine that comes back with an error is dead: Lua unwound
            every frame in it without emitting RET hooks, and it can never be
            resumed again.  Clear the leftovers so the thread is not left
@@ -1316,7 +1353,6 @@ void cocos_debug_lua_profiler_resume_leave(lua_State *L, int status) {
             EnterCriticalSection(&parent->lock);
             restart_qpc = lp_now();
             parent->paused = 0;
-            parent->running = 1;
             parent->owner_os_thread = GetCurrentThreadId();
             lp_arm_account_locked(parent, restart_qpc);
             LeaveCriticalSection(&parent->lock);
@@ -1330,7 +1366,7 @@ int cocos_debug_lua_profiler_protected_enter(lua_State *L) {
     LpPcallBase *base;
     int tracked = 0;
     uint64_t now;
-    if (!g_initialized || !g_recording || !L) return 0;
+    if (!lp_vm_callback_allowed(L)) return 0;
     now = lp_now();
     EnterCriticalSection(&g_lock);
     thread = lp_add_thread_locked(L);
@@ -1338,6 +1374,7 @@ int cocos_debug_lua_profiler_protected_enter(lua_State *L) {
         EnterCriticalSection(&thread->lock);
         lp_account_until_locked(thread, now);
         if (thread->pcall_depth < LP_PCALL_CAP) {
+            thread->owner_os_thread = GetCurrentThreadId();
             if (++g_pcall_token == 0) g_pcall_token = 1;
             base = &thread->pcall_base[thread->pcall_depth++];
             base->token = g_pcall_token;
@@ -1346,8 +1383,8 @@ int cocos_debug_lua_profiler_protected_enter(lua_State *L) {
             base->c_api_depth = thread->c_api_depth;
             thread->c_api_depth++;
             tracked = (int)base->token;
-            lp_arm_account_locked(thread, now);
-        }
+        } else lp_or_flag(COCOS_DEBUG_IPC_FRAME_STACK_DESYNC);
+        lp_arm_account_locked(thread, lp_now());
         LeaveCriticalSection(&thread->lock);
     }
     LeaveCriticalSection(&g_lock);
@@ -1360,7 +1397,7 @@ void cocos_debug_lua_profiler_protected_leave(lua_State *L, int tracked,
     LpPcallBase base;
     uint64_t now;
     int failed;
-    if (!tracked || !g_initialized || !g_recording || !L) return;
+    if (!tracked || !lp_vm_callback_allowed(L)) return;
     failed = (status != 0 && status != LUA_YIELD);
     now = lp_now();
     EnterCriticalSection(&g_lock);
@@ -1392,7 +1429,7 @@ void cocos_debug_lua_profiler_protected_leave(lua_State *L, int tracked,
     } else if (thread->c_api_depth > 0) {
         thread->c_api_depth--;
     }
-    lp_arm_account_locked(thread, now);
+    lp_arm_account_locked(thread, lp_now());
     LeaveCriticalSection(&thread->lock);
     LeaveCriticalSection(&g_lock);
 }
@@ -1400,15 +1437,16 @@ void cocos_debug_lua_profiler_protected_leave(lua_State *L, int tracked,
 void cocos_debug_lua_profiler_call_enter(lua_State *L) {
     LpThread *thread;
     uint64_t now;
-    if (!g_initialized || !g_recording || !L) return;
+    if (!lp_vm_callback_allowed(L)) return;
     now = lp_now();
     EnterCriticalSection(&g_lock);
     thread = lp_add_thread_locked(L);
     if (thread) {
         EnterCriticalSection(&thread->lock);
         lp_account_until_locked(thread, now);
+        thread->owner_os_thread = GetCurrentThreadId();
         thread->c_api_depth++;
-        lp_arm_account_locked(thread, now);
+        lp_arm_account_locked(thread, lp_now());
         LeaveCriticalSection(&thread->lock);
     }
     LeaveCriticalSection(&g_lock);
@@ -1417,7 +1455,7 @@ void cocos_debug_lua_profiler_call_enter(lua_State *L) {
 void cocos_debug_lua_profiler_call_leave(lua_State *L) {
     LpThread *thread;
     uint64_t now;
-    if (!g_initialized || !g_recording || !L) return;
+    if (!lp_vm_callback_allowed(L)) return;
     now = lp_now();
     EnterCriticalSection(&g_lock);
     thread = lp_find_thread_locked(L);
@@ -1425,7 +1463,7 @@ void cocos_debug_lua_profiler_call_leave(lua_State *L) {
         EnterCriticalSection(&thread->lock);
         lp_account_until_locked(thread, now);
         if (thread->c_api_depth > 0) thread->c_api_depth--;
-        lp_arm_account_locked(thread, now);
+        lp_arm_account_locked(thread, lp_now());
         LeaveCriticalSection(&thread->lock);
     }
     LeaveCriticalSection(&g_lock);
@@ -1435,10 +1473,21 @@ void cocos_debug_lua_profiler_set_line_capture(int enabled) {
     uint32_t i;
     if (!g_initialized) return;
     EnterCriticalSection(&g_lock);
-    g_line_capture = enabled ? 1 : 0;
-    if (g_recording) {
-        for (i = 0; i < g_thread_count; i++)
-            lp_install_thread_hook(g_threads[i].L, 1);
+    enabled = enabled ? 1 : 0;
+    if (g_line_capture == enabled) {
+        LeaveCriticalSection(&g_lock);
+        return;
+    }
+    g_line_capture = enabled;
+    if (g_recording && lp_vm_access_allowed()) {
+        for (i = 0; i < g_thread_count; i++) {
+            LpThread *thread = &g_threads[i];
+            if (!thread->L) continue;
+            if (g_api.thread_alive && !g_api.thread_alive(thread->L, thread->id))
+                continue;
+            lp_install_thread_hook(thread->L, 1);
+            if (!enabled) thread->open_line = 0;
+        }
     }
     LeaveCriticalSection(&g_lock);
 }
@@ -1458,16 +1507,21 @@ void cocos_debug_lua_profiler_frame_begin(uint64_t frame_sequence) {
     uint64_t carried_outside = 0;
     if (!g_initialized || !g_recording) return;
     EnterCriticalSection(&g_lock);
+    marker_qpc = lp_now();
     memset(&g_frame, 0, sizeof(g_frame));
     g_frame.sequence = frame_sequence;
+    carried_outside = lp_prune_threads_locked();
     for (i = 0; i < g_thread_count; i++) {
         LpThread *thread = &g_threads[i];
         int si;
+        if (!thread->L) continue;
         EnterCriticalSection(&thread->lock);
         /* The gap since the previous frame ended belongs to the frame that is
            starting now -- it is the Lua this frame has to make room for. */
+        lp_account_until_locked(thread, marker_qpc);
         carried_outside += thread->outside_qpc;
         thread->outside_qpc = 0;
+        thread->outside_open = 0;
         thread->outside_last_qpc = 0;
         thread->open_line = 0;
         thread->logical_qpc = 0;
@@ -1477,12 +1531,11 @@ void cocos_debug_lua_profiler_frame_begin(uint64_t frame_sequence) {
         thread->script_qpc = 0;
         thread->c_qpc = 0;
         thread->hook_events = 0;
-        thread->acc_count = 0;
+        lp_reset_local_methods(thread);
         thread->interval_count = 0;
         thread->line_count = 0;
         if (thread->storage) {
             memset(thread->storage->line_hash, 0, sizeof(thread->storage->line_hash));
-            memset(thread->storage->acc_hash, 0, sizeof(thread->storage->acc_hash));
         }
         for (si = 0; si < thread->stack_top; si++) {
             g_stacks[i][si].frame_logical_start = 0;
@@ -1491,13 +1544,13 @@ void cocos_debug_lua_profiler_frame_begin(uint64_t frame_sequence) {
         LeaveCriticalSection(&thread->lock);
     }
     g_pending_outside_qpc = carried_outside;
-    marker_qpc = lp_now();
     g_frame.active = 1;
     lp_emit_locked(COCOS_DEBUG_IPC_LUA_EVENT_FRAME_BEGIN, NULL, 0, 0, marker_qpc);
     begin_qpc = lp_now();
     g_frame.begin_qpc = begin_qpc;
     for (i = 0; i < g_thread_count; i++) {
         LpThread *thread = &g_threads[i];
+        if (!thread->L) continue;
         EnterCriticalSection(&thread->lock);
         if (lp_thread_in_lua(thread))
             lp_arm_account_locked(thread, begin_qpc);
@@ -1511,9 +1564,11 @@ int cocos_debug_lua_profiler_frame_end(CocosDebugLuaProfilerFrame *out) {
     uint64_t wall_qpc;
     uint64_t script_qpc = 0;
     uint64_t c_qpc = 0;
+    uint64_t named_script_qpc = 0;
+    uint64_t named_c_qpc = 0;
     uint32_t i;
     if (!out) return 0;
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, offsetof(CocosDebugLuaProfilerFrame, methods));
     if (!g_initialized || !g_recording) return 0;
     InterlockedExchange(&g_frame_closing, 1);
     end_qpc = lp_now();
@@ -1526,11 +1581,13 @@ int cocos_debug_lua_profiler_frame_end(CocosDebugLuaProfilerFrame *out) {
     for (i = 0; i < g_thread_count; i++) {
         LpThread *thread = &g_threads[i];
         int si;
+        if (!thread->L) continue;
         EnterCriticalSection(&thread->lock);
         if (lp_thread_in_lua(thread)) {
             lp_account_until_locked(thread, end_qpc);
             /* Still in Lua as the window closes: hand the ongoing slice over
                to the outside-window clock so the gap is not lost. */
+            thread->outside_open = g_suspend_depth == 0;
             thread->outside_last_qpc = end_qpc;
         }
         if (thread->busy_open) {
@@ -1541,16 +1598,10 @@ int cocos_debug_lua_profiler_frame_end(CocosDebugLuaProfilerFrame *out) {
         for (si = 0; si < thread->stack_top; si++) {
             LpStackEntry *entry = &g_stacks[i][si];
             LpLocalAcc *acc;
-            uint64_t inclusive = thread->logical_qpc >= entry->frame_logical_start
-                ? thread->logical_qpc - entry->frame_logical_start : 0;
+            lp_settle_entry_locked(thread, entry, 0);
             acc = lp_touch_local(thread, entry->method_id,
                                  entry->kind, entry->flags);
             if (!acc) continue;
-            acc->inclusive_qpc += inclusive;
-            if (inclusive > acc->max_inclusive_qpc)
-                acc->max_inclusive_qpc = inclusive;
-            if (entry->frame_self_qpc > acc->max_self_qpc)
-                acc->max_self_qpc = entry->frame_self_qpc;
             acc->active_at_end++;
         }
         script_qpc += thread->script_qpc;
@@ -1565,12 +1616,31 @@ int cocos_debug_lua_profiler_frame_end(CocosDebugLuaProfilerFrame *out) {
     for (i = 0; i < g_thread_count; i++) {
         LpThread *thread = &g_threads[i];
         uint32_t n;
+        if (!thread->L) continue;
         EnterCriticalSection(&thread->lock);
-        for (n = 0; n < thread->acc_count; n++)
-            lp_merge_method(out, &thread->storage->accs[n]);
+        for (n = 0; n < thread->acc_count; n++) {
+            const LpLocalAcc *acc = &thread->storage->accs[n];
+            if (!lp_merge_method(out, acc)) continue;
+            if (acc->kind == COCOS_DEBUG_IPC_LUA_METHOD_C)
+                named_c_qpc += acc->self_qpc;
+            else
+                named_script_qpc += acc->self_qpc;
+        }
         for (n = 0; n < thread->line_count; n++)
             lp_merge_line(out, &thread->storage->lines[n]);
         LeaveCriticalSection(&thread->lock);
+    }
+
+    /* Totals and named self use the same clock slices, so this is disjoint. */
+    if (script_qpc > named_script_qpc || c_qpc > named_c_qpc) {
+        if (!(g_frame.flags & COCOS_DEBUG_IPC_FRAME_METHOD_REASON_MASK))
+            lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_UNRESOLVED);
+        if (script_qpc > named_script_qpc)
+            lp_append_unattributed(out, COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_LUA,
+                                   COCOS_DEBUG_IPC_LUA_METHOD_LUA, script_qpc - named_script_qpc);
+        if (c_qpc > named_c_qpc)
+            lp_append_unattributed(out, COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_C,
+                                   COCOS_DEBUG_IPC_LUA_METHOD_C, c_qpc - named_c_qpc);
     }
 
     out->frame_sequence = g_frame.sequence;
@@ -1596,6 +1666,7 @@ void cocos_debug_lua_profiler_frame_abort(void) {
     EnterCriticalSection(&g_lock);
     g_frame.active = 0;
     for (i = 0; i < g_thread_count; i++) {
+        if (!g_threads[i].L) continue;
         EnterCriticalSection(&g_threads[i].lock);
         g_threads[i].last_account_qpc = 0;
         g_threads[i].busy_start_qpc = 0;
@@ -1611,21 +1682,22 @@ void cocos_debug_lua_profiler_pause_accounting(void) {
     if (!g_initialized || !g_recording) return;
     now = lp_now();
     EnterCriticalSection(&g_lock);
-    if (g_suspend_depth == 0 && g_frame.active) {
+    if (g_suspend_depth == 0) {
+        /* Settle the old window first, then disarm both clocks. */
         for (i = 0; i < g_thread_count; i++) {
+            if (!g_threads[i].L) continue;
             EnterCriticalSection(&g_threads[i].lock);
-            if (lp_thread_in_lua(&g_threads[i]))
-                lp_account_until_locked(&g_threads[i], now);
+            lp_account_until_locked(&g_threads[i], now);
             LeaveCriticalSection(&g_threads[i].lock);
         }
-    }
-    g_suspend_depth++;
-    for (i = 0; i < g_thread_count; i++) {
-        EnterCriticalSection(&g_threads[i].lock);
-        g_threads[i].last_account_qpc = 0;
-        lp_sync_busy_locked(&g_threads[i], now);
-        LeaveCriticalSection(&g_threads[i].lock);
-    }
+        g_suspend_depth = 1;
+        for (i = 0; i < g_thread_count; i++) {
+            if (!g_threads[i].L) continue;
+            EnterCriticalSection(&g_threads[i].lock);
+            lp_arm_account_locked(&g_threads[i], now);
+            LeaveCriticalSection(&g_threads[i].lock);
+        }
+    } else g_suspend_depth++;
     LeaveCriticalSection(&g_lock);
 }
 
@@ -1634,10 +1706,10 @@ void cocos_debug_lua_profiler_resume_accounting(void) {
     uint32_t i;
     if (!g_initialized || !g_recording) return;
     EnterCriticalSection(&g_lock);
-    if (g_suspend_depth > 0) g_suspend_depth--;
-    if (g_suspend_depth == 0 && g_frame.active) {
+    if (g_suspend_depth > 0 && --g_suspend_depth == 0) {
         now = lp_now();
         for (i = 0; i < g_thread_count; i++) {
+            if (!g_threads[i].L) continue;
             EnterCriticalSection(&g_threads[i].lock);
             lp_arm_account_locked(&g_threads[i], now);
             LeaveCriticalSection(&g_threads[i].lock);
@@ -1653,7 +1725,6 @@ void cocos_debug_lua_profiler_test_call(lua_State *L, uint32_t method_id,
     LpThread *thread;
     LpStackEntry *entry;
     LpLocalAcc *acc;
-    int was_running;
     EnterCriticalSection(&g_lock);
     thread = lp_add_thread_locked(L);
     if (!thread) {
@@ -1662,14 +1733,11 @@ void cocos_debug_lua_profiler_test_call(lua_State *L, uint32_t method_id,
     }
     EnterCriticalSection(&thread->lock);
     thread->owner_os_thread = GetCurrentThreadId();
-    was_running = thread->running;
     lp_account_until_locked(thread, now);
     if (g_frame.active) {
         thread->hook_events++;
         InterlockedIncrement(&g_frame.hook_events);
     }
-    if (!was_running && g_frame.active)
-        thread->logical_qpc = 0;
     if (thread->stack_top < COCOS_DEBUG_LUA_PROFILER_STACK_CAP) {
         entry = &g_stacks[thread->id - 1][thread->stack_top++];
         memset(entry, 0, sizeof(*entry));
@@ -1683,7 +1751,7 @@ void cocos_debug_lua_profiler_test_call(lua_State *L, uint32_t method_id,
         }
     } else {
         thread->overflow_depth++;
-        lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED);
+        lp_or_flag(COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED | COCOS_DEBUG_IPC_FRAME_METHOD_STACK_LIMITED);
     }
     thread->running = 1;
     lp_arm_account_locked(thread, now);
@@ -1695,7 +1763,6 @@ void cocos_debug_lua_profiler_test_return(lua_State *L, int tail_return) {
     uint64_t now = lp_now();
     LpThread *thread;
     LpStackEntry *entry;
-    LpLocalAcc *acc;
     (void)tail_return;
     EnterCriticalSection(&g_lock);
     thread = lp_find_thread_locked(L);
@@ -1712,22 +1779,8 @@ void cocos_debug_lua_profiler_test_return(lua_State *L, int tail_return) {
     if (thread->overflow_depth > 0) {
         thread->overflow_depth--;
     } else if (thread->stack_top > 0) {
-        uint64_t inclusive;
         entry = &g_stacks[thread->id - 1][thread->stack_top - 1];
-        inclusive = thread->logical_qpc >= entry->frame_logical_start
-            ? thread->logical_qpc - entry->frame_logical_start : 0;
-        if (g_frame.active) {
-            acc = lp_touch_local(thread, entry->method_id,
-                                 entry->kind, entry->flags);
-            if (acc) {
-                acc->inclusive_qpc += inclusive;
-                if (inclusive > acc->max_inclusive_qpc)
-                    acc->max_inclusive_qpc = inclusive;
-                if (entry->frame_self_qpc > acc->max_self_qpc)
-                    acc->max_self_qpc = entry->frame_self_qpc;
-                acc->calls_completed++;
-            }
-        }
+        lp_settle_entry_locked(thread, entry, 1);
         memset(entry, 0, sizeof(*entry));
         thread->stack_top--;
     } else {

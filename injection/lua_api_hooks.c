@@ -16,7 +16,7 @@ typedef void (__cdecl *LuaCallFn)(lua_State *, int, int);
 
 typedef struct ApiHook {
     uint8_t *target;
-    void *trampoline;
+    PVOID volatile trampoline;
     uint8_t original[16];
     int original_size;
 } ApiHook;
@@ -25,10 +25,13 @@ static ApiHook g_resume_hook;
 static ApiHook g_newthread_hook;
 static ApiHook g_pcall_hook;
 static ApiHook g_call_hook;
-static LuaResumeFn g_resume_original;
-static LuaNewThreadFn g_newthread_original;
-static LuaPcallFn g_pcall_original;
-static LuaCallFn g_call_original;
+#ifdef COCOS_DEBUG_LUA_API_HOOKS_TESTING
+static void (*g_after_patch)(void *target);
+
+void cocos_debug_lua_api_hooks_set_after_patch(void (*callback)(void *)) {
+    g_after_patch = callback;
+}
+#endif
 
 static int install_hook(ApiHook *hook, void *target_address,
                         void *replacement) {
@@ -63,17 +66,20 @@ static int install_hook(ApiHook *hook, void *target_address,
         memset(hook, 0, sizeof(*hook));
         return 0;
     }
-    /* No other thread may execute the target while the jmp is written. */
+    /* Make the original entry callable before any thread can see the detour. */
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+    InterlockedExchangePointer(&hook->trampoline, trampoline);
     patch_freeze_begin();
     hook->target[0] = 0xE9;
     relative = (int32_t)((uint8_t *)replacement - (hook->target + 5));
     memcpy(hook->target + 1, &relative, sizeof(relative));
     for (i = 5; i < stolen; i++) hook->target[i] = 0x90;
+    FlushInstructionCache(GetCurrentProcess(), hook->target, stolen);
     patch_freeze_end();
     VirtualProtect(hook->target, stolen, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), hook->target, stolen);
-    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
-    hook->trampoline = trampoline;
+#ifdef COCOS_DEBUG_LUA_API_HOOKS_TESTING
+    if (g_after_patch) g_after_patch(target_address);
+#endif
     return 1;
 }
 
@@ -96,13 +102,13 @@ static void remove_hook(ApiHook *hook) {
 static int __cdecl hook_lua_resume(lua_State *L, int nargs) {
     int result;
     cocos_debug_lua_profiler_resume_enter(L);
-    result = g_resume_original(L, nargs);
+    result = ((LuaResumeFn)g_resume_hook.trampoline)(L, nargs);
     cocos_debug_lua_profiler_resume_leave(L, result);
     return result;
 }
 
 static lua_State *__cdecl hook_lua_newthread(lua_State *L) {
-    lua_State *thread = g_newthread_original(L);
+    lua_State *thread = ((LuaNewThreadFn)g_newthread_hook.trampoline)(L);
     if (thread) cocos_debug_lua_profiler_register_thread(thread);
     return thread;
 }
@@ -114,7 +120,7 @@ static lua_State *__cdecl hook_lua_newthread(lua_State *L) {
 static int __cdecl hook_lua_pcall(lua_State *L, int nargs, int nresults,
                                   int errfunc) {
     int tracked = cocos_debug_lua_profiler_protected_enter(L);
-    int result = g_pcall_original(L, nargs, nresults, errfunc);
+    int result = ((LuaPcallFn)g_pcall_hook.trampoline)(L, nargs, nresults, errfunc);
     cocos_debug_lua_profiler_protected_leave(L, tracked, result);
     return result;
 }
@@ -123,7 +129,7 @@ static int __cdecl hook_lua_pcall(lua_State *L, int nargs, int nresults,
    and the enclosing pcall restores C-API depth from its saved base. */
 static void __cdecl hook_lua_call(lua_State *L, int nargs, int nresults) {
     cocos_debug_lua_profiler_call_enter(L);
-    g_call_original(L, nargs, nresults);
+    ((LuaCallFn)g_call_hook.trampoline)(L, nargs, nresults);
     cocos_debug_lua_profiler_call_leave(L);
 }
 
@@ -135,25 +141,21 @@ int cocos_debug_lua_api_hooks_install(void *lua_resume_address,
     if (lua_resume_address &&
         install_hook(&g_resume_hook, lua_resume_address,
                      (void *)hook_lua_resume)) {
-        g_resume_original = (LuaResumeFn)g_resume_hook.trampoline;
         installed |= 1;
     }
     if (lua_newthread_address &&
         install_hook(&g_newthread_hook, lua_newthread_address,
                      (void *)hook_lua_newthread)) {
-        g_newthread_original = (LuaNewThreadFn)g_newthread_hook.trampoline;
         installed |= 2;
     }
     if (lua_pcall_address &&
         install_hook(&g_pcall_hook, lua_pcall_address,
                      (void *)hook_lua_pcall)) {
-        g_pcall_original = (LuaPcallFn)g_pcall_hook.trampoline;
         installed |= 4;
     }
     if (lua_call_address &&
         install_hook(&g_call_hook, lua_call_address,
                      (void *)hook_lua_call)) {
-        g_call_original = (LuaCallFn)g_call_hook.trampoline;
         installed |= 8;
     }
     return installed;
@@ -164,8 +166,4 @@ void cocos_debug_lua_api_hooks_remove(void) {
     remove_hook(&g_pcall_hook);
     remove_hook(&g_newthread_hook);
     remove_hook(&g_resume_hook);
-    g_call_original = NULL;
-    g_pcall_original = NULL;
-    g_newthread_original = NULL;
-    g_resume_original = NULL;
 }

@@ -9,6 +9,21 @@
 static HANDLE g_mapping;
 static CocosDebugIpcBlock *g_block;
 
+#define METHOD_INDEX_CAP (COCOS_DEBUG_IPC_METHOD_DICT_CAP * 2u)
+static uint16_t g_method_index[METHOD_INDEX_CAP];
+static CRITICAL_SECTION g_method_lock;
+
+static uint32_t find_method_slot(uint32_t hash, const char *name) {
+    uint32_t slot = hash % METHOD_INDEX_CAP;
+    while (g_method_index[slot]) {
+        const CocosDebugIpcMethodDictionaryEntry *entry =
+            &g_block->dictionary[g_method_index[slot] - 1];
+        if (entry->hash == hash && strcmp(entry->key, name) == 0) break;
+        slot = (slot + 1) % METHOD_INDEX_CAP;
+    }
+    return slot;
+}
+
 static uint32_t hash_key(const char *key) {
     const unsigned char *p = (const unsigned char *)(key ? key : "");
     uint32_t hash = 2166136261u;
@@ -44,6 +59,14 @@ int cocos_debug_telemetry_open(DWORD pid) {
         return 0;
     }
     g_block = block;
+    InitializeCriticalSection(&g_method_lock);
+    memset(g_method_index, 0, sizeof(g_method_index));
+    /* The shared dictionary stores dense IDs; only the writer needs a hash index. */
+    for (uint32_t i = 0; i < COCOS_DEBUG_IPC_METHOD_DICT_CAP; i++) {
+        const CocosDebugIpcMethodDictionaryEntry *entry = &block->dictionary[i];
+        if (entry->method_id != i + 1) break;
+        g_method_index[find_method_slot(entry->hash, entry->key)] = (uint16_t)(i + 1);
+    }
     QueryPerformanceFrequency(&freq);
     g_block->header.qpc_frequency = (uint64_t)freq.QuadPart;
     g_block->header.features =
@@ -62,6 +85,7 @@ void cocos_debug_telemetry_close(void) {
         InterlockedExchange((LONG *)&g_block->header.producer_alive, 0);
         UnmapViewOfFile(g_block);
         g_block = NULL;
+        DeleteCriticalSection(&g_method_lock);
     }
     if (g_mapping) {
         CloseHandle(g_mapping);
@@ -117,42 +141,33 @@ int cocos_debug_telemetry_viewer_alive(void) {
 
 uint32_t cocos_debug_telemetry_intern_method(const char *key) {
     char bounded[COCOS_DEBUG_IPC_METHOD_KEY];
-    const char *name;
-    uint32_t hash, start, i;
+    uint32_t hash, slot, count, id;
+    CocosDebugIpcMethodDictionaryEntry *entry;
     if (!g_block || !key || !key[0]) return 0;
-    /* Truncate before hashing, not after.  The stored copy is only
-       COCOS_DEBUG_IPC_METHOD_KEY bytes, so a longer key hashed over its full
-       length could never compare equal to that copy: every call with such a
-       key allocated a fresh dictionary slot.  The dictionary is process
-       global and never cleared, so 4096 of those and every later method gets
-       method_id 0 -- its time then only shows up in the lua_cpu total and
-       disappears from the method table.  Line sampling is what produced
-       over-long keys, by interning whole chunk sources. */
+    /* Hash the bounded key that will actually be stored and compared. */
     strncpy(bounded, key, sizeof(bounded) - 1);
     bounded[sizeof(bounded) - 1] = 0;
-    name = bounded;
-    hash = hash_key(name);
-    start = hash % COCOS_DEBUG_IPC_METHOD_DICT_CAP;
-    for (i = 0; i < COCOS_DEBUG_IPC_METHOD_DICT_CAP; i++) {
-        uint32_t slot = (start + i) % COCOS_DEBUG_IPC_METHOD_DICT_CAP;
-        CocosDebugIpcMethodDictionaryEntry *entry = &g_block->dictionary[slot];
-        if (entry->method_id != 0) {
-            if (entry->hash == hash &&
-                strncmp(entry->key, name, COCOS_DEBUG_IPC_METHOD_KEY) == 0)
-                return entry->method_id;
-            continue;
-        }
-        InterlockedIncrement((LONG *)&entry->sequence);
-        entry->method_id = slot + 1;
-        entry->hash = hash;
-        strncpy(entry->key, name, COCOS_DEBUG_IPC_METHOD_KEY - 1);
-        entry->key[COCOS_DEBUG_IPC_METHOD_KEY - 1] = 0;
-        MemoryBarrier();
-        InterlockedIncrement((LONG *)&entry->sequence);
-        InterlockedIncrement((LONG *)&g_block->header.dictionary_count);
-        return entry->method_id;
-    }
-    return 0;
+    hash = hash_key(bounded);
+    /* Line sampling and call hooks can intern from different threads. */
+    EnterCriticalSection(&g_method_lock);
+    slot = find_method_slot(hash, bounded);
+    id = g_method_index[slot];
+    if (id) goto done;
+    count = (uint32_t)g_block->header.dictionary_count;
+    if (count >= COCOS_DEBUG_IPC_METHOD_DICT_CAP) goto done;
+    entry = &g_block->dictionary[count];
+    id = count + 1;
+    InterlockedIncrement((LONG *)&entry->sequence);
+    entry->method_id = id;
+    entry->hash = hash;
+    memcpy(entry->key, bounded, sizeof(bounded));
+    MemoryBarrier();
+    InterlockedIncrement((LONG *)&entry->sequence);
+    g_method_index[slot] = (uint16_t)id;
+    InterlockedIncrement((LONG *)&g_block->header.dictionary_count);
+done:
+    LeaveCriticalSection(&g_method_lock);
+    return id;
 }
 
 CocosDebugIpcFrame *cocos_debug_telemetry_begin_frame(uint64_t publish_sequence) {
@@ -161,7 +176,7 @@ CocosDebugIpcFrame *cocos_debug_telemetry_begin_frame(uint64_t publish_sequence)
     if (!g_block) return NULL;
     frame = &g_block->frames[publish_sequence % COCOS_DEBUG_IPC_FRAME_CAP];
     InterlockedIncrement((LONG *)&frame->sequence);
-    /* Skip the 2048 method slots; publisher copies only method_count entries. */
+    /* Skip unused method slots; the publisher copies only method_count entries. */
     memset((unsigned char *)frame + clear_offset, 0,
            COCOS_DEBUG_IPC_FRAME_PREFIX_SIZE - clear_offset);
     memset(frame->lines, 0, sizeof(frame->lines));

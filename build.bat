@@ -18,6 +18,8 @@ where g++ >nul 2>&1 || (echo [X] g++ not found && exit /b 1)
 
 set "CFLAGS=-m32 -O2 -Wall"
 set "CXXFLAGS=-m32 -O2 -std=gnu++11 -Wall -DCOCOS_DEBUG_IMGUI_NO_DWMAPI -DIMGUI_IMPL_WIN32_DISABLE_GAMEPAD -include %SRC%debugview\mingw_compat.h"
+set "LUA_NUM_SOURCE="
+if exist "%LUA_INC%\lnum.c" set "LUA_NUM_SOURCE="%LUA_INC%\lnum.c""
 
 echo.
 echo === Step 1: embed headless Lua bootstrap ===
@@ -30,6 +32,7 @@ gcc %CFLAGS% -I"%LUA_INC%" -I"%SRC%common" -I"%SRC%injection" -shared ^
   -o "%GEN%\inject_exec.dll" ^
   "%SRC%injection\injected_runtime.c" "%SRC%injection\telemetry_writer.c" ^
   "%SRC%injection\lua_profiler.c" ^
+  "%SRC%injection\lua_profiler_vm.c" ^
   "%SRC%injection\lua_api_hooks.c" ^
   -lpsapi -static-libgcc
 if errorlevel 1 (echo [X] FAILED && exit /b 1)
@@ -68,10 +71,13 @@ if errorlevel 1 (echo [X] FAILED && exit /b 1)
 echo [OK]
 
 echo === Step 7: Lua 5.1 integration test ===
+gcc %CFLAGS% -DLUA_LIB -I"%LUA_INC%" -c "%LUA_INC%\int64.c" -o "%GEN%\lua_int64_test.o"
+if errorlevel 1 (echo [X] FAILED && exit /b 1)
 gcc %CFLAGS% -Wno-misleading-indentation -Wno-format -Wno-unused-function ^
   -DLUA_USE_WINDOWS -I"%LUA_INC%" -I"%SRC%common" -I"%SRC%injection" ^
   -o "%GEN%\lua_profiler_lua51_test.exe" ^
   "%SRC%tests\lua_profiler_lua51_test.c" "%SRC%injection\lua_profiler.c" ^
+  "%SRC%injection\lua_profiler_vm.c" ^
   "%SRC%injection\lua_api_hooks.c" ^
   "%LUA_INC%\lapi.c" "%LUA_INC%\lauxlib.c" "%LUA_INC%\lbaselib.c" ^
   "%LUA_INC%\lcode.c" "%LUA_INC%\ldblib.c" "%LUA_INC%\ldebug.c" ^
@@ -82,12 +88,23 @@ gcc %CFLAGS% -Wno-misleading-indentation -Wno-format -Wno-unused-function ^
   "%LUA_INC%\loslib.c" "%LUA_INC%\lparser.c" "%LUA_INC%\lstate.c" ^
   "%LUA_INC%\lstring.c" "%LUA_INC%\lstrlib.c" "%LUA_INC%\ltable.c" ^
   "%LUA_INC%\ltablib.c" "%LUA_INC%\ltm.c" "%LUA_INC%\lundump.c" ^
-  "%LUA_INC%\lvm.c" "%LUA_INC%\lzio.c" "%LUA_INC%\int64.c" ^
+  "%LUA_INC%\lvm.c" "%LUA_INC%\lzio.c" %LUA_NUM_SOURCE% "%GEN%\lua_int64_test.o" ^
   -lm -static-libgcc
 if errorlevel 1 (echo [X] FAILED && exit /b 1)
 "%GEN%\lua_profiler_lua51_test.exe"
 if errorlevel 1 (echo [X] FAILED && exit /b 1)
 echo [OK]
+
+if defined COCOS_DEBUG_TEST_HOST_LUA_DLL (
+  echo === Optional: host Lua DLL integration test ===
+  gcc %CFLAGS% -DCOCOS_DEBUG_LUA_API_HOOKS_TESTING -I"%LUA_INC%" -I"%SRC%common" -I"%SRC%injection" ^
+    -o "%GEN%\lua_profiler_host_dll_test.exe" ^
+    "%SRC%tests\lua_profiler_host_dll_test.c" "%SRC%injection\lua_profiler.c" ^
+    "%SRC%injection\lua_profiler_vm.c" "%SRC%injection\lua_api_hooks.c" -static-libgcc
+  if errorlevel 1 (echo [X] FAILED && exit /b 1)
+  "%GEN%\lua_profiler_host_dll_test.exe" "%COCOS_DEBUG_TEST_HOST_LUA_DLL%"
+  if errorlevel 1 (echo [X] FAILED && exit /b 1)
+)
 
 echo === Step 8: recording format test ===
 g++ %CXXFLAGS% -I"%SRC%common" -I"%SRC%injection" -I"%SRC%debugview" ^

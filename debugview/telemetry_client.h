@@ -59,9 +59,8 @@ struct LuaLineSnapshot {
     const std::string *function_name;
     int32_t line;
     uint32_t samples;
-    /* Wall time on this line in ms.  `samples` counts VM instruction batches
-       (one per 4000 instructions) and is blind to time spent inside C calls;
-       line_ms is the real clock and is the number to sort by. */
+    /* Measured slices attributed to the last sampled line; they can include
+       calls or other lines executed before the next instruction-count sample. */
     float line_ms;
 
     LuaLineSnapshot()
@@ -107,8 +106,7 @@ struct FrameSnapshot {
        proc_private_kb is private commit. Both in KB; 0 on older recordings. */
     float proc_ws_kb;
     float proc_private_kb;
-    /* Hook events observed.  Multiplied by ~0.23us this is the observer's own
-       cost, which lands in body_ms and not in any Lua metric. */
+    /* Hook events observed in the frame; no observer execution time is measured. */
     uint32_t hook_events;
     uint32_t flags;
     float scene_render_ms;

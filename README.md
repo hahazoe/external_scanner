@@ -26,7 +26,7 @@ flowchart LR
     UI --> Injector
   end
   subgraph ipc [Named shared memory]
-    Map["Local\\CocosDebugProfiler_v13_pid"]
+    Map["Local\\CocosDebugProfiler_v14_pid"]
   end
   subgraph target [Target process]
     DLL[inject_exec.dll]
@@ -40,7 +40,7 @@ flowchart LR
   DLL <--> Map
 ```
 
-两端通过 `Local\CocosDebugProfiler_v13_<pid>` 通信。协议定义在 [`common/profiler_ipc.h`](common/profiler_ipc.h)：双向命令、心跳、方法字典、256 帧 seqlock 环、可开关的 Lua 事件环、getData 按文件样本。
+两端通过 `Local\CocosDebugProfiler_v14_<pid>` 通信。协议定义在 [`common/profiler_ipc.h`](common/profiler_ipc.h)：双向命令、心跳、方法字典、256 帧 seqlock 环、可开关的 Lua 事件环、getData 按文件样本。
 
 注入后的主循环挂在目标窗口过程上，以 `Director::drawScene` 为帧边界；远程 Lua 不在 C++ hook 里直接 `pcall`，而是由 Cocos Scheduler 在安全 Lua 上下文中 drain。
 
@@ -95,7 +95,7 @@ build\generated\runtime_ab_test.exe <pid>
 
 1. 启动目标 Cocos2d 进程，再启动 `build/debugview.exe`。
 2. 在 Target 下拉框选择进程（列表只包含有可见主窗口的进程），点 **Inject and connect**。
-3. 点 **Start profiling** 开始采集。连接时会跳过 IPC 环里上一轮残留帧。
+3. 点 **Start profiling** 开始采集，默认统计每个 Lua 函数的 self / inclusive / 调用次数。连接时会跳过 IPC 环里上一轮残留帧。
 4. 在曲线上单击一帧，查看该帧 Lua 方法表、C++ hook、可选行热点 / 原始事件。
 5. **Stop** 只关掉高开销 Lua hook；DLL 仍驻留，之后可以再次 Start。
 6. **Run Lua String** 向目标 Lua 状态投递一段脚本；**DebugList** 管理可保存、可热键的片段。
@@ -105,7 +105,7 @@ build\generated\runtime_ab_test.exe <pid>
 
 - **Follow target window**：DebugView 吸附在目标窗口右侧。
 - **Pause view**：冻结曲线与选中帧，不影响目标侧是否仍在采集。
-- **Capture Lua details**：临时打开 VM COUNT 采样，用于行热点。
+- **Capture Lua details**：手动临时打开 VM COUNT 采样，用于行热点；慢帧不会自动开启。
 - **Trace Start / Stop**：打开/关闭原始 Lua 事件环（开销明显高于聚合表）。
 - **Spike hints**：按设定的 Body 预算标出慢帧。
 - DebugList 热键是全局的：即使 DebugView 不在前台也会触发；Windows 会吃掉该组合，目标进程收不到。
@@ -136,13 +136,29 @@ Lua 统计窗口严格限定为 `Director::drawScene` 原函数体。CALL / RET 
 | Lua 总耗时 (`lua_cpu_ms`) | 窗口内脚本 self + C self，由构造相等。并行多 `lua_State` 时是求和，可以大于 wall |
 | Lua 脚本 | 影子栈顶为 Lua / main 的独占时间 |
 | C | 从 Lua 调进去的 C 函数独占时间，加上 `lua_pcall` / `lua_call` / `lua_resume` 空栈上的 VM 开销。不含 drawScene / Renderer 等 C++ hook |
-| Lua wall | 所有 Lua 线程执行区间的并集，只作多线程重叠参考；衡量占用用总耗时 |
+| Lua wall | 所有 Lua 线程执行区间的并集，包含这些区间内的采集开销；不能直接当作纯业务耗时 |
 | Lua outside | 上一帧 drawScene 结束到本帧窗口打开之间的 Lua，不进总耗时 |
 | inclusive | 含同一 `lua_State` 的嵌套调用 |
 | self（方法表） | 不含子调用 |
-| 行热点 | 每 4000 条 VM 指令一次 COUNT 采样，只是样本数和占比，不是精确毫秒 |
+| 行热点 | 每 4000 条 VM 指令一次 COUNT 采样；毫秒按最近采样行归因，可能覆盖后续调用，不是精确逐行计时 |
 
 协议里 `lua_frame_index` 与 `render_frame_sequence` 分开传输，不要假定严格一一对应。
+
+### Lua 计时实现
+
+- [`injection/lua_profiler.c`](injection/lua_profiler.c) 维护每协程影子栈、单调逻辑时钟和帧内累加器。普通返回、异常展开、帧末结算共用一套 inclusive 结算；异常退出保留已执行时间，但不增加正常返回次数。
+- 每次 hook 在解析元数据前截断上一业务时间片，采集完成后重新计时。self / inclusive 扣掉显式 hook 处理区间，但仍受计时器、VM 调用 hook 的边界成本和系统调度影响；`lua_cpu_ms` 是累计经过时间，不是操作系统 CPU 周期统计。
+- [`injection/lua_profiler_vm.c`](injection/lua_profiler_vm.c) 通过公开 Lua API 管理弱表：协程弱值不阻止 GC，函数弱键缓存避免地址回收复用后的错误命中。函数名称在首次遇到时解析；匿名 C 函数的缓存另外区分调用者，C 函数标识还包含原生函数地址。
+- 弱表写入可能分配 Lua 内存，使用受保护调用捕获错误，避免 Lua longjmp 穿过采集锁。缓存写入失败可以重试，不把观察器错误传给业务调用。Lua 来源标识还包含完整 source/name 的指纹，避免显示路径截短后误合并。
+- 已有协程在首次 resume / call 时自动接入，不遍历 VM 私有 GC 链。帧边界清理已回收协程并复用槽位，Stop / 行采样开关也会检查弱引用。
+- 每协程方法表按需增长；采集连接共享 16384 项字典，IPC 每帧最多输出 4096 个具名条目。诊断区分字典满、单帧明细满、栈深限制、分配失败和无法解析。进入帧总量但未被具名条目覆盖的 self 耗时按 Lua/C 汇总到 `<unattributed Lua>` / `<unattributed C>`；汇总行没有真实调用次数或调用峰值。
+- 正常返回次数只统计 RET / TAILRET；VM 空栈预算是合成 `[C]:<vm>` 项，没有真实调用次数，其 inclusive 等于 self。Lua 方法按源码位置和解析名称聚合，共用定义的闭包实例可能合并。
+
+本地回归覆盖异常、深层 pcall、尾调用、跨帧、yield / resume、GC、函数缓存、方法容量和元数据开销隔离。可另跑名称缓存基准（同一计时内核，比较缓存开关，不代表游戏实际提速）：
+
+```bat
+build\generated\lua_profiler_lua51_test.exe --benchmark
+```
 
 ## 通信协议
 
@@ -150,9 +166,9 @@ Lua 统计窗口严格限定为 `Director::drawScene` 原函数体。CALL / RET 
 
 | 项 | 值 |
 |----|----|
-| 映射名 | `Local\CocosDebugProfiler_v13_<pid>` |
+| 映射名 | `Local\CocosDebugProfiler_v14_<pid>` |
 | magic | `0x42444343`（`CCDB`） |
-| 版本 | 8 |
+| 版本 | 14 |
 
 Viewer 先 `CreateFileMapping` 并写入注入配置（Lua state、drawScene 地址、bootstrap 脚本、dump 目录等），再把 DLL 写到 `%TEMP%\cocos_debug_profiler_<pid>_<tick>.dll` 后 `LoadLibrary`。DLL 打开同一映射，安装 hook，把帧写入环形缓冲。
 
@@ -165,7 +181,7 @@ magic 或版本不一致会直接拒绝连接，不读旧协议。
 ### 录制 `.cocosdbg`
 
 - magic：`CCDBREC1`（8 字节）
-- 版本：5；升级后不读旧文件
+- 当前写入版本：9；支持读取版本 5 至 9
 - 默认文件名：`cocosdbg_capture_YYYYMMDD_HHMMSS.cocosdbg`
 - 内容：帧快照（Lua 方法、C++ hook、行样本、可选 trace 事件）以及窗口预览图
 
@@ -200,7 +216,10 @@ magic 或版本不一致会直接拒绝连接，不读旧协议。
 | `tests/ipc_selftest.c` | 共享内存映射、字典、帧 seqlock、事件、命令 |
 | `tests/lua_profiler_core_test.c` | 调用栈、self/inclusive；恒等式 总=脚本+C；空栈 VM；窗口外排除；单线程 wall≈cpu |
 | `tests/lua_profiler_lua51_test.c` | 真 `lua_pcall` / `lua_call` 嵌套、kind 拆分、出错展开 |
+| `tests/lua_profiler_host_dll_test.c` | 在独立进程中加载指定的 32 位 Lua DLL，验证反复启停、协程回收和 VM 关闭 |
 | `tests/recording_io_test.cpp` | `.cocosdbg` 往返与旧版本拒绝 |
+
+设置 `COCOS_DEBUG_TEST_HOST_LUA_DLL` 为目标 `liblua.dll` 的绝对路径后运行 `build.bat`，可附带运行 DLL 集成测试，无需启动游戏。
 
 `tests/runtime_ab_test.c` 不进默认构建，需要 `build.bat ab` 且目标进程已在运行。
 

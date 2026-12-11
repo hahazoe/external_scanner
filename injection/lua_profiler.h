@@ -21,6 +21,11 @@ typedef uint32_t (*CocosDebugLuaInternFn)(const char *);
 typedef void (*CocosDebugLuaEmitEventFn)(const CocosDebugIpcLuaEvent *);
 typedef uint64_t (*CocosDebugLuaClockFn)(void *);
 
+typedef int (*CocosDebugLuaTrackThreadFn)(lua_State *, uint32_t);
+typedef int (*CocosDebugLuaThreadAliveFn)(lua_State *, uint32_t);
+typedef uint32_t (*CocosDebugLuaLookupFunctionFn)(lua_State *, lua_Debug *, uint32_t, const void **);
+typedef void (*CocosDebugLuaCacheFunctionFn)(lua_State *, lua_Debug *, uint32_t, uint32_t);
+
 typedef struct CocosDebugLuaProfilerApi {
     CocosDebugLuaSetHookFn sethook;
     CocosDebugLuaGetInfoFn getinfo;
@@ -30,6 +35,13 @@ typedef struct CocosDebugLuaProfilerApi {
     CocosDebugLuaClockFn clock_now;
     void *clock_userdata;
     uint64_t qpc_frequency;
+    /* Optional VM adapter: weak references never extend coroutine/function
+       lifetimes. All callbacks preserve the Lua value stack. */
+    CocosDebugLuaTrackThreadFn track_thread;
+    CocosDebugLuaThreadAliveFn thread_alive;
+    int (*on_owner_thread)(void);
+    CocosDebugLuaLookupFunctionFn lookup_function;
+    CocosDebugLuaCacheFunctionFn cache_function;
 } CocosDebugLuaProfilerApi;
 
 typedef struct CocosDebugLuaProfilerFrame {

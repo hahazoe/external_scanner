@@ -61,7 +61,9 @@ static void test_round_trip(const char *path) {
     frame.lua_c_self_ms = 5.0f;
     frame.lua_mem_kb = 2048.0f;
     frame.hook_events = 123;
-    frame.flags = COCOS_DEBUG_IPC_FRAME_LINE_CAPTURED;
+    frame.flags = COCOS_DEBUG_IPC_FRAME_LINE_CAPTURED |
+                  COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED |
+                  COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL;
     frame.actor_x = 128.5f;
     frame.actor_y = -64.25f;
     frame.actor_valid = 1;
@@ -78,6 +80,13 @@ static void test_round_trip(const char *path) {
     method.calls_completed = 1;
     method.active_at_end = 1;
     frame.lua_methods.push_back(method);
+    {
+        LuaMethodSnapshot unattributed;
+        unattributed.name = cocos_debug_pool_intern("<unattributed C>");
+        unattributed.kind = COCOS_DEBUG_IPC_LUA_METHOD_C;
+        unattributed.self_ms = unattributed.inclusive_ms = 5.0f;
+        frame.lua_methods.push_back(unattributed);
+    }
 
     cpp.name = cocos_debug_pool_intern("cocos2d::Director::drawScene");
     cpp.total_ms = 25.0f;
@@ -129,9 +138,13 @@ static void test_round_trip(const char *path) {
               "Lua wall");
         CHECK(loaded.lua_cpu_ms == frame.lua_cpu_ms,
               "Lua CPU");
-        CHECK(loaded.lua_methods.size() == 1 &&
+        CHECK(loaded.lua_methods.size() == 2 &&
               loaded.lua_methods[0].inclusive_ms == method.inclusive_ms,
               "method fields");
+        CHECK(loaded.flags == frame.flags && loaded.lua_methods.size() == 2 &&
+              cocos_debug_snapshot_text(loaded.lua_methods[1].name) == "<unattributed C>" &&
+              loaded.lua_methods[1].self_ms == 5.0f &&
+              loaded.lua_methods[1].calls_started == 0, "unattributed method and reason");
         CHECK(loaded.cpp_methods.size() == 1 &&
               loaded.cpp_methods[0].call_sequence == cpp.call_sequence,
               "C++ call sequence");

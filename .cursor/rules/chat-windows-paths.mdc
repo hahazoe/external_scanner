@@ -1,0 +1,19 @@
+---
+description: Windows 下聊天可点击路径写法，避免 Unable to resolve resource
+alwaysApply: true
+---
+
+# Chat 路径（Windows）
+
+Cursor 聊天点开绝对 Windows 反斜杠路径会变成 `C:%5C...` 并报 Unable to resolve resource。目录也不能当编辑器资源打开。
+
+## 必做
+
+- 工作区内路径：用**正斜杠相对路径**，写在反引号里，例如 `` `build/generated/yzst_triple/README.md` ``
+- 指向目录时：链到目录内**真实文件**（优先 `README.md`），不要只给目录绝对路径
+- 需要打开资源管理器时：用 shell `explorer <dir>`，不要指望聊天目录链接
+
+## 禁止
+
+- 聊天正文里写 `C:\Users\...` 这类反斜杠绝对路径当可点击链接
+- 只贴目录路径并期望用户点开（如 `...\yzst_triple\`）

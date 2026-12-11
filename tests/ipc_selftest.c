@@ -21,8 +21,8 @@ int main(void) {
     int command_sequence = 0;
 
     CHECK(sizeof(CocosDebugIpcBlock) < 48u * 1024u * 1024u, "IPC mapping unexpectedly large");
-    CHECK(COCOS_DEBUG_IPC_VERSION == 13u, "unexpected IPC version");
-    CHECK(sizeof(CocosDebugIpcMethodSample) == 40u, "method layout");
+    CHECK(COCOS_DEBUG_IPC_VERSION == 14u, "unexpected IPC version");
+    CHECK(sizeof(CocosDebugIpcMethodSample) == 36u, "method layout");
     CHECK(sizeof(CocosDebugIpcLuaEvent) == 40u, "event layout");
     /* Lines carry a qpc budget now, so the layout is 24 bytes, not 16. */
     CHECK(sizeof(CocosDebugIpcLineSample) == 24u, "line layout");
@@ -125,9 +125,30 @@ int main(void) {
     CHECK(ipc->header.command_ack == 7, "command acknowledgement");
     CHECK(cocos_debug_telemetry_viewer_alive(), "viewer heartbeat");
 
+    {
+        uint32_t i, first_unused = (uint32_t)ipc->header.dictionary_count;
+        char key[64];
+        for (i = first_unused; i < COCOS_DEBUG_IPC_METHOD_DICT_CAP; i++) {
+            _snprintf(key, sizeof(key), "capacity.lua:%u:Lua:entry", i);
+            CHECK(cocos_debug_telemetry_intern_method(key) == i + 1,
+                  "dictionary must fill with stable dense IDs");
+        }
+        CHECK((uint32_t)ipc->header.dictionary_count == COCOS_DEBUG_IPC_METHOD_DICT_CAP,
+              "dictionary count at capacity");
+        CHECK(cocos_debug_telemetry_intern_method(key) == COCOS_DEBUG_IPC_METHOD_DICT_CAP,
+              "last ID remains usable at capacity");
+        CHECK(cocos_debug_telemetry_intern_method("new entry beyond capacity") == 0,
+              "dictionary rejects only new keys at capacity");
+        cocos_debug_telemetry_close();
+        CHECK(cocos_debug_telemetry_open(pid), "reopen populated shared dictionary");
+        CHECK(cocos_debug_telemetry_intern_method("foo.lua:10:Lua:update") == first_method,
+              "dictionary rebuild preserves existing IDs");
+    }
+
     cocos_debug_telemetry_close();
     UnmapViewOfFile(ipc);
     CloseHandle(mapping);
-    puts("[OK] profiler IPC self-test");
+    printf("[OK] profiler IPC self-test (%.2f MiB mapping)\n",
+           (double)sizeof(CocosDebugIpcBlock) / (1024 * 1024));
     return 0;
 }

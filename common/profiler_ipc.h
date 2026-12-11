@@ -9,13 +9,16 @@ extern "C" {
 #endif
 
 #define COCOS_DEBUG_IPC_MAGIC 0x42444343u /* CCDB */
-#define COCOS_DEBUG_IPC_VERSION 13u
+#define COCOS_DEBUG_IPC_VERSION 14u
 #define COCOS_DEBUG_IPC_MAPPING_FMT "Local\\CocosDebugProfiler_v%u_%lu"
 
 #define COCOS_DEBUG_IPC_CPP_CAP 24
 #define COCOS_DEBUG_IPC_CPP_NAME 80
-#define COCOS_DEBUG_IPC_METHOD_CAP 2048
-#define COCOS_DEBUG_IPC_METHOD_DICT_CAP 4096
+#define COCOS_DEBUG_IPC_NAMED_METHOD_CAP 4096
+#define COCOS_DEBUG_IPC_METHOD_CAP (COCOS_DEBUG_IPC_NAMED_METHOD_CAP + 2)
+#define COCOS_DEBUG_IPC_METHOD_DICT_CAP 16384
+#define COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_LUA 0xfffffffeu
+#define COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_C 0xffffffffu
 #define COCOS_DEBUG_IPC_METHOD_KEY 256
 #define COCOS_DEBUG_IPC_FRAME_CAP 256
 #define COCOS_DEBUG_IPC_LINE_CAP 128
@@ -57,8 +60,18 @@ enum CocosDebugIpcFrameFlags {
     COCOS_DEBUG_IPC_FRAME_STACK_DESYNC = 1u << 5,
     COCOS_DEBUG_IPC_FRAME_STATE_CONCURRENT = 1u << 6,
     COCOS_DEBUG_IPC_FRAME_INTERVAL_LIMITED = 1u << 7,
-    COCOS_DEBUG_IPC_FRAME_FILE_IO_LIMITED = 1u << 8
+    COCOS_DEBUG_IPC_FRAME_FILE_IO_LIMITED = 1u << 8,
+    COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL = 1u << 9,
+    COCOS_DEBUG_IPC_FRAME_METHOD_FRAME_FULL = 1u << 10,
+    COCOS_DEBUG_IPC_FRAME_METHOD_STORAGE_FAILED = 1u << 11,
+    COCOS_DEBUG_IPC_FRAME_METHOD_STACK_LIMITED = 1u << 12,
+    COCOS_DEBUG_IPC_FRAME_METHOD_UNRESOLVED = 1u << 13
 };
+
+#define COCOS_DEBUG_IPC_FRAME_METHOD_REASON_MASK \
+    (COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL | COCOS_DEBUG_IPC_FRAME_METHOD_FRAME_FULL | \
+     COCOS_DEBUG_IPC_FRAME_METHOD_STORAGE_FAILED | COCOS_DEBUG_IPC_FRAME_METHOD_STACK_LIMITED | \
+     COCOS_DEBUG_IPC_FRAME_METHOD_UNRESOLVED)
 
 enum CocosDebugIpcFeatures {
     COCOS_DEBUG_IPC_FEATURE_FRAME_METHODS = 1u << 0,
@@ -138,7 +151,6 @@ typedef struct CocosDebugIpcMethodSample {
     uint32_t calls_started;
     uint32_t calls_completed;
     uint32_t active_at_end;
-    uint32_t reserved;
 } CocosDebugIpcMethodSample;
 
 typedef struct CocosDebugIpcCppSample {
@@ -274,14 +286,14 @@ typedef struct CocosDebugIpcBlock {
 #define COCOS_DEBUG_IPC_FRAME_PREFIX_SIZE (offsetof(CocosDebugIpcFrame, methods))
 
 #ifdef __cplusplus
-static_assert(sizeof(CocosDebugIpcMethodSample) == 40, "IPC method layout changed");
+static_assert(sizeof(CocosDebugIpcMethodSample) == 36, "IPC method layout changed");
 static_assert(sizeof(CocosDebugIpcCppSample) == 24, "IPC C++ layout changed");
 static_assert(sizeof(CocosDebugIpcLineSample) == 24, "IPC line layout changed");
 static_assert(sizeof(CocosDebugIpcFileIoSample) == 276, "IPC file_io layout changed");
 static_assert(sizeof(CocosDebugIpcLuaEvent) == 40, "IPC event layout changed");
 static_assert(sizeof(CocosDebugIpcBlock) < 48u * 1024u * 1024u, "IPC mapping is too large");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(CocosDebugIpcMethodSample) == 40, "IPC method layout changed");
+_Static_assert(sizeof(CocosDebugIpcMethodSample) == 36, "IPC method layout changed");
 _Static_assert(sizeof(CocosDebugIpcCppSample) == 24, "IPC C++ layout changed");
 _Static_assert(sizeof(CocosDebugIpcLineSample) == 24, "IPC line layout changed");
 _Static_assert(sizeof(CocosDebugIpcFileIoSample) == 276, "IPC file_io layout changed");

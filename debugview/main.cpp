@@ -188,11 +188,13 @@ struct InjectionWorkerResult {
     bool success;
 };
 
-/* Measured on this profiler: 300k Lua calls cost 20.8 ms bare and 158.3 ms
-   with the hook installed, i.e. ~0.23 us per hook event.  That cost lands in
-   drawScene body and never in lua_cpu, so it has to be subtracted -- not
-   ignored -- before a frame's Lua share is judged. */
-static const double kHookOverheadMsPerEvent = 0.00023;
+/* Recordings through v9 store method names and kinds, but not dictionary IDs. */
+typedef std::pair<uintptr_t, uint32_t> MethodKey;
+
+static MethodKey methodKey(const LuaMethodSnapshot &m) {
+    return m.method_id ? MethodKey(0, m.method_id)
+                       : MethodKey(reinterpret_cast<uintptr_t>(m.name), m.kind);
+}
 
 /* One Lua method summed over a window of frames.  A single frame is the unit
    the profiler reports, but the questions that matter ("which method only
@@ -201,7 +203,7 @@ static const double kHookOverheadMsPerEvent = 0.00023;
    distribution, and the split between quiet frames and spike frames. */
 struct MethodAggregate {
     const std::string *name;
-    uint32_t method_id;
+    MethodKey key;
     uint16_t kind;
     uint32_t hit_frames;
     double self_sum;
@@ -214,12 +216,13 @@ struct MethodAggregate {
     double baseline_self_sum;
     uint32_t spike_hits;
     double spike_self_sum;
+    float p95_self;
     std::vector<float> self_samples;
 
     MethodAggregate()
-        : name(0), method_id(0), kind(0), hit_frames(0), self_sum(0),
+        : name(0), kind(0), hit_frames(0), self_sum(0),
           self_max(0), inclusive_sum(0), calls_started(0), baseline_hits(0),
-          baseline_self_sum(0), spike_hits(0), spike_self_sum(0) {}
+          baseline_self_sum(0), spike_hits(0), spike_self_sum(0), p95_self(0) {}
 
     double selfPerHit() const {
         return hit_frames ? self_sum / (double)hit_frames : 0.0;
@@ -231,13 +234,12 @@ struct MethodAggregate {
         return spike_hits ? spike_self_sum / (double)spike_hits : 0.0;
     }
     double spikeDelta() const { return spikeMean() - baselineMean(); }
-    double p95Self() const {
-        if (self_samples.empty()) return 0.0;
-        std::vector<float> sorted(self_samples);
-        std::sort(sorted.begin(), sorted.end());
-        size_t index = (size_t)(0.95 * (double)(sorted.size() - 1) + 0.5);
-        if (index >= sorted.size()) index = sorted.size() - 1;
-        return (double)sorted[index];
+    void finish() {
+        if (self_samples.empty()) return;
+        size_t index = (size_t)(0.95 * (double)(self_samples.size() - 1) + 0.5);
+        std::nth_element(self_samples.begin(), self_samples.begin() + index,
+                         self_samples.end());
+        p95_self = self_samples[index];
     }
 };
 
@@ -271,14 +273,15 @@ struct Application {
     bool show_cross_frame;
     char aggregate_filter[128];
     int aggregate_window;
-    uint32_t selected_method_id;
+    MethodKey selected_method_key;
     std::string selected_method_label;
-    std::map<uint32_t, size_t> aggregate_index;
+    std::map<MethodKey, size_t> aggregate_index;
     std::vector<MethodAggregate> aggregates;
     size_t aggregate_cached_size;
     uint64_t aggregate_cached_first;
     DWORD aggregate_last_build;
     size_t aggregate_frame_count;
+    size_t aggregate_incomplete_method_frames;
     size_t aggregate_spike_count;
     double aggregate_median_baseline_ms;
     std::vector<double> ts_x;
@@ -331,9 +334,9 @@ struct Application {
           show_cpp_hooks_plot(true),
           method_kind_filter(0),
           show_cross_frame(false), aggregate_window(600),
-          selected_method_id(0), aggregate_cached_size(0),
+          aggregate_cached_size(0),
           aggregate_cached_first(0), aggregate_last_build(0),
-          aggregate_frame_count(0), aggregate_spike_count(0),
+          aggregate_frame_count(0), aggregate_incomplete_method_frames(0), aggregate_spike_count(0),
           aggregate_median_baseline_ms(0), ts_dirty(true),
           last_preview_tick(0),
           last_plot_xmin(0), last_plot_xmax(0), plot_begin_index(0),
@@ -1361,15 +1364,23 @@ struct Application {
         struct FlagName { uint32_t bit; const char *name; };
         static const FlagName names[] = {
             {COCOS_DEBUG_IPC_FRAME_EVENT_DROPPED, "事件被丢弃"},
-            {COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED, "方法数到上限"},
+            {COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED, "函数明细不完整"},
+            {COCOS_DEBUG_IPC_FRAME_METHOD_DICT_FULL, "函数字典已满"},
+            {COCOS_DEBUG_IPC_FRAME_METHOD_FRAME_FULL, "单帧函数明细已满"},
+            {COCOS_DEBUG_IPC_FRAME_METHOD_STORAGE_FAILED, "函数统计内存分配失败"},
+            {COCOS_DEBUG_IPC_FRAME_METHOD_STACK_LIMITED, "函数调用栈达到上限"},
+            {COCOS_DEBUG_IPC_FRAME_METHOD_UNRESOLVED, "部分函数未识别"},
             {COCOS_DEBUG_IPC_FRAME_THREAD_LIMITED, "线程数到上限"},
             {COCOS_DEBUG_IPC_FRAME_LINE_LIMITED, "行采样到上限"},
             {COCOS_DEBUG_IPC_FRAME_LINE_CAPTURED, "已采集行"},
             {COCOS_DEBUG_IPC_FRAME_STACK_DESYNC, "栈不同步"},
             {COCOS_DEBUG_IPC_FRAME_STATE_CONCURRENT, "状态并发"},
-            {COCOS_DEBUG_IPC_FRAME_INTERVAL_LIMITED, "区间数到上限"}
+            {COCOS_DEBUG_IPC_FRAME_INTERVAL_LIMITED, "墙钟区间记录到上限"},
+            {COCOS_DEBUG_IPC_FRAME_FILE_IO_LIMITED, "文件耗时记录到上限"}
         };
         std::string text;
+        if (flags & COCOS_DEBUG_IPC_FRAME_METHOD_REASON_MASK)
+            flags &= ~COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED;
         uint32_t unknown = flags;
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
             if (!(flags & names[i].bit)) continue;
@@ -1392,7 +1403,7 @@ struct Application {
         if (!frame) return;
         ImGui::SeparatorText("选中帧");
         ImGui::Text("Lua 帧 %u | 渲染帧 %u | 帧间隔 %.3f ms | 主体 %.3f ms | "
-                    "事件 %u | 跟踪事件 %u",
+                    "Lua hook 事件 %u | 跟踪事件 %u",
                     frame->lua_frame_index, frame->render_frame_sequence,
                     frame->frame_period_ms, frame->drawscene_body_ms,
                     frame->hook_events, (unsigned)frame->trace_events.size());
@@ -1408,24 +1419,13 @@ struct Application {
                               "墙钟是多线程忙区间并集，只作参考。\n"
                               "窗口外 = 窗口外 Lua，不进总耗时。");
         {
-            /* Lua memory is the only GC-pressure signal Lua 5.1 gives us
-               (no generational stats, no pause/step counters): a sawtooth is
-               normal, a monotone climb is a leak, and a jump inside one frame
-               is a table/string storm. */
             size_t index = frameIndexOf(frame);
             float previous_mem = 0.0f;
             bool has_previous = index != (size_t)-1 && index > 0;
             if (has_previous) previous_mem = history[index - 1].lua_mem_kb;
-            ImGui::Text("Lua 内存 %.1f KB（%+.1f KB/帧）| 观察者开销约 %.3f ms "
-                        "（%u 次 hook）",
+            ImGui::Text("Lua 内存 %.1f KB（%+.1f KB）",
                         frame->lua_mem_kb,
-                        has_previous ? frame->lua_mem_kb - previous_mem : 0.0f,
-                        (double)frame->hook_events * kHookOverheadMsPerEvent,
-                        frame->hook_events);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("观察者开销是分析器自己的 hook 成本\n"
-                                  "（每次事件约 0.23 微秒）。它算在主体里，不算进任何\n"
-                                  "Lua 指标。先扣掉它，再判断是不是 Lua 的问题。");
+                        has_previous ? frame->lua_mem_kb - previous_mem : 0.0f);
         }
         {
             size_t index = frameIndexOf(frame);
@@ -1457,14 +1457,15 @@ struct Application {
         }
         if (frame->flags) {
             std::string flags = frameFlagsText(frame->flags);
-            ImGui::TextColored(ImVec4(1, .45f, .2f, 1),
-                               "采集标记：%s（0x%X）",
-                               flags.c_str(), frame->flags);
+            if (frame->flags & ~COCOS_DEBUG_IPC_FRAME_LINE_CAPTURED)
+                ImGui::TextColored(ImVec4(1, .45f, .2f, 1), "采集标记：%s", flags.c_str());
+            else
+                ImGui::TextDisabled("采集标记：%s", flags.c_str());
         }
         if (ImGui::CollapsingHeader("Lua 热点行##frame_details",
                 frame->lua_lines.empty() ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
             if (frame->lua_lines.empty()) {
-                ImGui::TextDisabled("本帧没有行采样。点击 Capture Lua details，或等一次 Lua 尖刺。");
+                ImGui::TextDisabled("本帧没有行采样。点击 Capture Lua details 开始采样。");
             } else {
                 std::vector<size_t> line_order;
                 uint64_t total_line_samples = 0;
@@ -1482,10 +1483,10 @@ struct Application {
                         ImVec2(-1, 180))) {
                     ImGui::TableSetupColumn("源文件");
                     ImGui::TableSetupColumn("行");
-                    ImGui::TableSetupColumn("耗时 ms", ImGuiTableColumnFlags_DefaultSort |
+                    ImGui::TableSetupColumn("采样归因 ms", ImGuiTableColumnFlags_DefaultSort |
                                                        ImGuiTableColumnFlags_PreferSortDescending);
                     ImGui::TableSetupColumn("采样次数");
-                    ImGui::TableSetupColumn("占比");
+                    ImGui::TableSetupColumn(total_line_ms > 0.0 ? "时间占比" : "样本占比");
                     ImGui::TableSetupColumn("函数");
                     ImGui::TableHeadersRow();
                     ImGuiTableSortSpecs *sort_specs = ImGui::TableGetSortSpecs();
@@ -1496,7 +1497,7 @@ struct Application {
                         ascending = sort_specs->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
                     }
                     std::sort(line_order.begin(), line_order.end(),
-                              [frame, sort_column, ascending](size_t a, size_t b) {
+                              [frame, sort_column, ascending, total_line_ms](size_t a, size_t b) {
                         const LuaLineSnapshot &lhs = frame->lua_lines[a];
                         const LuaLineSnapshot &rhs = frame->lua_lines[b];
                         int comparison = 0;
@@ -1506,7 +1507,12 @@ struct Application {
                         case 1: comparison = lhs.line < rhs.line ? -1 : lhs.line > rhs.line; break;
                         case 2: comparison = lhs.line_ms < rhs.line_ms ? -1 : lhs.line_ms > rhs.line_ms; break;
                         case 3: comparison = lhs.samples < rhs.samples ? -1 : lhs.samples > rhs.samples; break;
-                        case 4: comparison = lhs.samples < rhs.samples ? -1 : lhs.samples > rhs.samples; break;
+                        case 4:
+                            if (total_line_ms > 0.0)
+                                comparison = lhs.line_ms < rhs.line_ms ? -1 : lhs.line_ms > rhs.line_ms;
+                            else
+                                comparison = lhs.samples < rhs.samples ? -1 : lhs.samples > rhs.samples;
+                            break;
                         default: comparison = cocos_debug_snapshot_text(lhs.function_name).compare(
                                 cocos_debug_snapshot_text(rhs.function_name)); break;
                         }
@@ -1539,9 +1545,8 @@ struct Application {
                     }
                     ImGui::EndTable();
                     if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("耗时 ms 是这一行的墙钟时间，包含从这一行调进 C 函数的时间。\n"
-                                          "采样次数按虚拟机指令批计数（每 4000 条指令一次），看不到 C 里的时间。\n"
-                                          "按耗时排序，不要按采样次数。");
+                        ImGui::SetTooltip("采样归因时间是记入最近一次采样行的时间，可能包含 C 调用和其他行的执行。\n"
+                                          "每 4000 条 VM 指令采样一次；占比的分母是本帧已记录的行数据。");
                 }
             }
         }
@@ -1636,7 +1641,7 @@ struct Application {
         if (ImGui::CollapsingHeader("引擎##frame_details", ImGuiTreeNodeFlags_DefaultOpen) &&
             ImGui::BeginTable("engine_metrics", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
             ImGui::TableSetupColumn("指标");
-            ImGui::TableSetupColumn("ms");
+            ImGui::TableSetupColumn("数值（耗时 ms）");
             ImGui::TableHeadersRow();
             ImGui::TableNextRow();
             ImGui::TableNextColumn(); ImGui::TextUnformatted("drawScene 主体");
@@ -1689,14 +1694,11 @@ struct Application {
                 ImGui::SetTooltip("这一帧窗口开始之前那段空隙里跑的 Lua。\n"
                                   "不算进 Lua 总耗时，也不记到任何方法上。");
             ImGui::TableNextRow();
-            ImGui::TableNextColumn(); ImGui::TextUnformatted("观察者开销（估计）");
-            ImGui::TableNextColumn(); ImGui::Text("%.3f",
-                (double)frame->hook_events * kHookOverheadMsPerEvent);
+            ImGui::TableNextColumn(); ImGui::TextUnformatted("采集器自身耗时");
+            ImGui::TableNextColumn(); ImGui::TextDisabled("未单独测量");
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%u 次 hook 事件 × 约 0.23 微秒。这是分析器\n"
-                                  "自己的成本，算在主体里面，所以主体减去它\n"
-                                  "才是不插桩时游戏本来的开销。",
-                                  frame->hook_events);
+                ImGui::SetTooltip("hook 次数是实测计数，每次成本随函数和采集选项变化。\n"
+                                  "要估算采集影响，应对比同一场景开启和关闭采集时的帧间隔。");
             ImGui::TableNextRow();
             ImGui::TableNextColumn(); ImGui::TextUnformatted("Lua 内存");
             {
@@ -1709,9 +1711,7 @@ struct Application {
                             has_previous ? frame->lua_mem_kb - previous_mem : 0.0f);
             }
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Lua 5.1 没有分代回收统计，所以 Lua 总字节数\n"
-                                  "是唯一的压力信号：锯齿是正常回收，\n"
-                                  "一直往上爬是泄漏。");
+                ImGui::SetTooltip("Lua 堆在分配和回收时会波动；需比较多次回收后的存量来排查泄漏。");
             ImGui::TableNextRow();
             ImGui::TableNextColumn(); ImGui::TextUnformatted("进程内存");
             {
@@ -1922,6 +1922,7 @@ struct Application {
         aggregates.clear();
         aggregate_index.clear();
         aggregate_frame_count = 0;
+        aggregate_incomplete_method_frames = 0;
         aggregate_spike_count = 0;
         aggregate_median_baseline_ms = 0;
         if (n == 0) {
@@ -1936,23 +1937,28 @@ struct Application {
             const FrameSnapshot &f = history[i];
             bool spike = f.drawscene_body_ms > thr;
             aggregate_frame_count++;
+            if (f.flags & (COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED |
+                           COCOS_DEBUG_IPC_FRAME_THREAD_LIMITED |
+                           COCOS_DEBUG_IPC_FRAME_STACK_DESYNC |
+                           COCOS_DEBUG_IPC_FRAME_STATE_CONCURRENT))
+                ++aggregate_incomplete_method_frames;
             if (spike)
                 aggregate_spike_count++;
             else
                 baseline_body.push_back(f.drawscene_body_ms);
             for (size_t j = 0; j < f.lua_methods.size(); j++) {
                 const LuaMethodSnapshot &m = f.lua_methods[j];
-                if (!m.method_id) continue;
-                std::map<uint32_t, size_t>::iterator it =
-                    aggregate_index.find(m.method_id);
+                if (!m.method_id && !m.name) continue;
+                MethodKey key = methodKey(m);
+                std::map<MethodKey, size_t>::iterator it = aggregate_index.find(key);
                 size_t slot;
                 if (it == aggregate_index.end()) {
                     MethodAggregate agg;
-                    agg.method_id = m.method_id;
+                    agg.key = key;
                     agg.name = m.name;
                     agg.kind = m.kind;
                     slot = aggregates.size();
-                    aggregate_index[m.method_id] = slot;
+                    aggregate_index[key] = slot;
                     aggregates.push_back(agg);
                 } else {
                     slot = it->second;
@@ -1973,6 +1979,8 @@ struct Application {
                 }
             }
         }
+        for (size_t i = 0; i < aggregates.size(); ++i)
+            aggregates[i].finish();
         if (!baseline_body.empty()) {
             std::sort(baseline_body.begin(), baseline_body.end());
             aggregate_median_baseline_ms =
@@ -1985,13 +1993,13 @@ struct Application {
         ts_x.clear();
         ts_y.clear();
         ts_body.clear();
-        if (!selected_method_id) return;
+        if (selected_method_key == MethodKey()) return;
         size_t begin = aggregateBeginIndex();
         for (size_t i = begin; i < history.size(); i++) {
             const FrameSnapshot &f = history[i];
             double value = 0.0;
             for (size_t j = 0; j < f.lua_methods.size(); j++) {
-                if (f.lua_methods[j].method_id == selected_method_id)
+                if (methodKey(f.lua_methods[j]) == selected_method_key)
                     value += (double)f.lua_methods[j].self_ms;
             }
             ts_x.push_back((double)f.lua_frame_index);
@@ -2001,8 +2009,8 @@ struct Application {
         ts_dirty = false;
     }
 
-    void selectMethod(uint32_t method_id, const std::string *name) {
-        selected_method_id = method_id;
+    void selectMethod(MethodKey key, const std::string *name) {
+        selected_method_key = key;
         selected_method_label = name ? cocos_debug_snapshot_text(name)
                                      : std::string();
         ts_dirty = true;
@@ -2027,6 +2035,10 @@ struct Application {
                         ? 100.0 * (double)aggregate_spike_count /
                               (double)aggregate_frame_count : 0.0,
                     aggregate_median_baseline_ms);
+        if (aggregate_incomplete_method_frames)
+            ImGui::TextColored(ImVec4(1, .7f, .2f, 1),
+                               "此窗口有 %u 帧的方法归因可能不完整。",
+                               (unsigned)aggregate_incomplete_method_frames);
         if (history.empty()) {
             ImGui::TextDisabled("还没有帧。");
             return;
@@ -2097,8 +2109,8 @@ struct Application {
                                      lhs.self_sum > rhs.self_sum; break;
                 case 5: comparison = lhs.selfPerHit() < rhs.selfPerHit() ? -1 :
                                      lhs.selfPerHit() > rhs.selfPerHit(); break;
-                case 6: comparison = lhs.p95Self() < rhs.p95Self() ? -1 :
-                                     lhs.p95Self() > rhs.p95Self(); break;
+                case 6: comparison = lhs.p95_self < rhs.p95_self ? -1 :
+                                     lhs.p95_self > rhs.p95_self; break;
                 case 7: comparison = lhs.self_max < rhs.self_max ? -1 :
                                      lhs.self_max > rhs.self_max; break;
                 case 8: comparison = lhs.inclusive_sum < rhs.inclusive_sum ? -1 :
@@ -2115,11 +2127,11 @@ struct Application {
                     const MethodAggregate &item = aggregates[order[(size_t)row]];
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    ImGui::PushID((int)item.method_id);
+                    ImGui::PushID((int)order[(size_t)row]);
                     if (ImGui::Selectable(cocos_debug_snapshot_text(item.name).c_str(),
-                                          item.method_id == selected_method_id,
+                                          item.key == selected_method_key,
                                           ImGuiSelectableFlags_SpanAllColumns))
-                        selectMethod(item.method_id, item.name);
+                        selectMethod(item.key, item.name);
                     ImGui::PopID();
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(luaMethodKindName(item.kind));
@@ -2130,7 +2142,7 @@ struct Application {
                               (double)aggregate_frame_count : 0.0);
                     ImGui::TableNextColumn(); ImGui::Text("%.2f", item.self_sum);
                     ImGui::TableNextColumn(); ImGui::Text("%.3f", item.selfPerHit());
-                    ImGui::TableNextColumn(); ImGui::Text("%.3f", item.p95Self());
+                    ImGui::TableNextColumn(); ImGui::Text("%.3f", item.p95_self);
                     ImGui::TableNextColumn(); ImGui::Text("%.3f", item.self_max);
                     ImGui::TableNextColumn(); ImGui::Text("%.2f", item.inclusive_sum);
                     ImGui::TableNextColumn(); ImGui::Text("%llu",
@@ -2216,12 +2228,12 @@ struct Application {
                             aggregates[spike_order[(size_t)row]];
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn();
-                        ImGui::PushID((int)item.method_id);
+                        ImGui::PushID((int)spike_order[(size_t)row]);
                         if (ImGui::Selectable(
                                 cocos_debug_snapshot_text(item.name).c_str(),
-                                item.method_id == selected_method_id,
+                                item.key == selected_method_key,
                                 ImGuiSelectableFlags_SpanAllColumns))
-                            selectMethod(item.method_id, item.name);
+                            selectMethod(item.key, item.name);
                         ImGui::PopID();
                         ImGui::TableNextColumn();
                         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f),
@@ -2245,18 +2257,18 @@ struct Application {
 
         /* ---- per-method curve ---- */
         if (ts_dirty) rebuildTimeSeries();
-        if (selected_method_id && !ts_x.empty()) {
+        if (selected_method_key != MethodKey() && !ts_x.empty()) {
             ImGui::TextUnformatted(selected_method_label.c_str());
             ImGui::SameLine();
             if (ImGui::Button("清除##ts_clear"))
-                selectMethod(0, 0);
+                selectMethod(MethodKey(), 0);
             if (ImPlot::BeginPlot("方法自身##cross_ts", ImVec2(-1, 200))) {
                 ImPlot::SetupAxes("帧", "ms");
                 ImPlot::PlotLine("主体", &ts_x[0], &ts_body[0], (int)ts_x.size());
                 ImPlot::PlotLine("自身", &ts_x[0], &ts_y[0], (int)ts_x.size());
                 ImPlot::EndPlot();
             }
-        } else if (!selected_method_id) {
+        } else if (selected_method_key == MethodKey()) {
             ImGui::TextDisabled("在上面选一个方法，画出它每一帧的自身耗时。");
         }
     }

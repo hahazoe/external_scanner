@@ -93,7 +93,7 @@ void TelemetryClient::stopIngest() {
     thread = ingest_thread_;
     ingest_thread_ = NULL;
     if (thread) {
-        WaitForSingleObject(thread, 5000);
+        WaitForSingleObject(thread, INFINITE);
         CloseHandle(thread);
     }
     InterlockedExchange(&ingest_running_, 0);
@@ -174,6 +174,10 @@ const std::string *TelemetryClient::methodName(uint32_t method_id) {
     CocosDebugIpcMethodDictionaryEntry *entry;
     LONG before, after;
     char key[COCOS_DEBUG_IPC_METHOD_KEY];
+    if (method_id == COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_LUA)
+        return cocos_debug_pool_intern("<unattributed Lua>");
+    if (method_id == COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_C)
+        return cocos_debug_pool_intern("<unattributed C>");
     if (!session_ || !session_->ipc || method_id == 0 ||
         method_id > COCOS_DEBUG_IPC_METHOD_DICT_CAP) {
         _snprintf(fallback, sizeof(fallback), "#%u", method_id);

@@ -14,9 +14,9 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
-#include "lstate.h"
 #include "telemetry_writer.h"
 #include "lua_profiler.h"
+#include "lua_profiler_vm.h"
 #include "lua_api_hooks.h"
 #include "x86_insn.h"
 #include "patch_freeze.h"
@@ -42,7 +42,6 @@ typedef int (__cdecl *lua_gc_fn)(lua_State*, int, int);
 #define REMOTE_CODE_MAX COCOS_DEBUG_IPC_REMOTE_LUA_CAP
 
 #define PROF_DETAIL_FRAMES 180
-#define PROF_AUTO_DETAIL_LUA_MS 16.67
 
 static lua_State *g_L = NULL;
 static luaL_loadstring_fn g_LS = NULL;
@@ -861,14 +860,10 @@ static void publish_precise_frame(const CocosDebugLuaProfilerFrame *frame) {
     cocos_debug_telemetry_end_frame(out);
 }
 
-static void update_precise_detail_capture_after_frame(
-    const CocosDebugLuaProfilerFrame *frame) {
+static void update_precise_detail_capture_after_frame(void) {
     int was_active = g_detail_active;
     if (g_detail_frames_remaining > 0)
         g_detail_frames_remaining--;
-    if (frame && frame->lua_wall_ms >= PROF_AUTO_DETAIL_LUA_MS &&
-        g_detail_frames_remaining < PROF_DETAIL_FRAMES)
-        g_detail_frames_remaining = PROF_DETAIL_FRAMES;
     g_detail_active = g_detail_frames_remaining > 0;
     if (g_detail_active != was_active)
         cocos_debug_lua_profiler_set_line_capture(g_detail_active);
@@ -885,10 +880,9 @@ static int g_lua_mem_sample_counter;
 static double g_lua_mem_cached_kb;
 
 static FARPROC resolve_proc(const char *name);
-static void luajit_disable_engine_for_hooks(lua_State *L);
 
 static double query_lua_mem_kb(void) {
-    if (!g_L || !g_GC) return 0.0;
+    if (!g_L || !g_GC || !cocos_debug_lua_profiler_vm_on_owner_thread()) return 0.0;
     /* Sample every published frame. LUA_GCCOUNT is cheap; the old 8-frame
        cache made the MB axis Autofit into a staircase. */
     g_lua_mem_sample_counter = 0;
@@ -939,36 +933,52 @@ static void query_process_mem_kb(float *ws_kb, float *private_kb) {
         *ws_kb = (float)((double)info.PrivateWorkingSetSize / 1024.0);
 }
 
-static void discover_precise_lua_threads(lua_State *root) {
-    global_State *global;
-    GCObject *object;
-    if (!root) return;
-    /* LuaJIT's global_State / GC layout is not the PUC-Rio 5.1 shape that
-       lstate.h describes. Walking rootgc here would crash; new threads are
-       still registered via the lua_newthread hook. */
-    if (resolve_proc("luaJIT_setmode")) return;
-    global = G(root);
-    if (!global) return;
-    for (object = global->rootgc; object != NULL; object = object->gch.next) {
-        if (object->gch.tt == LUA_TTHREAD)
-            cocos_debug_lua_profiler_register_thread(gco2th(object));
-    }
-}
+typedef int (__cdecl *luaJIT_setmode_fn)(lua_State *, int, int);
+static luaJIT_setmode_fn g_profiler_jit_setmode;
 
-static void luajit_disable_engine_for_hooks(lua_State *L) {
-    typedef int (__cdecl *luaJIT_setmode_fn)(lua_State *, int, int);
-    luaJIT_setmode_fn setmode;
-    if (!L) return;
-    setmode = (luaJIT_setmode_fn)resolve_proc("luaJIT_setmode");
-    if (!setmode) return;
-    /* LUAJIT_MODE_ENGINE=0, LUAJIT_MODE_OFF=0: force interpreter so
-       lua_sethook CALL/RET/COUNT actually fire on hot paths. */
-    setmode(L, 0, 0);
+static int __cdecl profiler_prepare_vm(lua_State *L) {
+    CocosDebugLuaProfilerVmApi vm;
+    HMODULE module = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)g_GI, &module))
+        return 0;
+    memset(&vm, 0, sizeof(vm));
+#define LP_RESOLVE_VM(member, symbol) vm.member = (__typeof__(vm.member))GetProcAddress(module, symbol)
+    LP_RESOLVE_VM(settop, "lua_settop");
+    LP_RESOLVE_VM(newthread, "lua_newthread");
+    LP_RESOLVE_VM(newuserdata, "lua_newuserdata");
+    LP_RESOLVE_VM(xmove, "lua_xmove");
+    LP_RESOLVE_VM(pushlightuserdata, "lua_pushlightuserdata");
+    LP_RESOLVE_VM(pushthread, "lua_pushthread");
+    LP_RESOLVE_VM(pushvalue, "lua_pushvalue");
+    LP_RESOLVE_VM(pushcclosure, "lua_pushcclosure");
+    LP_RESOLVE_VM(createtable, "lua_createtable");
+    LP_RESOLVE_VM(pushstring, "lua_pushstring");
+    LP_RESOLVE_VM(setfield, "lua_setfield");
+    LP_RESOLVE_VM(setmetatable, "lua_setmetatable");
+    LP_RESOLVE_VM(rawset, "lua_rawset");
+    LP_RESOLVE_VM(rawgeti, "lua_rawgeti");
+    LP_RESOLVE_VM(rawseti, "lua_rawseti");
+    LP_RESOLVE_VM(tothread, "lua_tothread");
+    LP_RESOLVE_VM(topointer, "lua_topointer");
+    LP_RESOLVE_VM(tocfunction, "lua_tocfunction");
+    LP_RESOLVE_VM(type, "lua_type");
+    LP_RESOLVE_VM(touserdata, "lua_touserdata");
+    vm.getinfo = g_GI;
+#undef LP_RESOLVE_VM
+    if (cocos_debug_lua_profiler_vm_prepare(&vm, L))
+        g_profiler_jit_setmode = (luaJIT_setmode_fn)GetProcAddress(module, "luaJIT_setmode");
+    return 0;
 }
 
 static int profiler_start_recording(void) {
-    if (!g_SH || !g_GI) return 0;
     if (g_recording) return 1;
+    if (!cocos_debug_lua_profiler_vm_on_owner_thread()) {
+        cocos_debug_telemetry_set_state(COCOS_DEBUG_IPC_STATE_ERROR,
+                                        "Lua profiler requires a live Lua VM on the frame thread");
+        return 0;
+    }
     g_recording = 1;
     g_frame_index = 0;
     cpp_hooks_reset_metrics();
@@ -983,11 +993,11 @@ static int profiler_start_recording(void) {
     g_detail_active = 0;
     g_lua_mem_sample_counter = 8;
     g_lua_mem_cached_kb = 0.0;
-    luajit_disable_engine_for_hooks(g_L);
-    cocos_debug_lua_profiler_start();
+    /* LuaJIT's interpreter is required for hooks on hot call paths. */
+    if (g_profiler_jit_setmode) g_profiler_jit_setmode(g_L, 0, 0);
     cocos_debug_lua_profiler_set_line_capture(0);
+    cocos_debug_lua_profiler_start();
     cocos_debug_lua_profiler_register_thread(g_L);
-    discover_precise_lua_threads(g_L);
     cocos_debug_telemetry_set_state(COCOS_DEBUG_IPC_STATE_RECORDING, NULL);
     return 1;
 }
@@ -1044,6 +1054,12 @@ static void profiler_on_drawscene_begin(double now, uint32_t this_ptr) {
     float loop_ms;
 
     if (!g_recording) return;
+    if (!cocos_debug_lua_profiler_vm_on_owner_thread()) {
+        profiler_stop_recording();
+        cocos_debug_telemetry_set_state(COCOS_DEBUG_IPC_STATE_ERROR,
+                                       "Lua VM closed or frame thread changed; profiling stopped");
+        return;
+    }
     g_director_this = this_ptr;
     try_hook_live_renderer(this_ptr);
 
@@ -1244,7 +1260,7 @@ static void profiler_on_drawscene_end(void) {
         g_frame_index++;
         g_pending_begin_s = g_previous_drawscene_begin;
         g_has_pending_frame = 1;
-        update_precise_detail_capture_after_frame(&g_precise_frame);
+        update_precise_detail_capture_after_frame();
     }
     command = profiler_poll_and_apply_command();
     if (command == COCOS_DEBUG_IPC_CMD_START) return;
@@ -1593,7 +1609,14 @@ static void run_lua_on_window_thread(void) {
         err = g_PC(g_L, 0, 1, 0);
         if (!err) {
             pop_one(g_L);
-            if (!install_drawscene_hook()) {
+            if (g_PCC) {
+                g_PCC(g_L, profiler_prepare_vm, 0);
+                err = g_PC(g_L, 0, 0, 0);
+                if (err) pop_one(g_L);
+            }
+            if (err || !cocos_debug_lua_profiler_vm_on_owner_thread()) {
+                cocos_debug_telemetry_set_state(COCOS_DEBUG_IPC_STATE_ERROR, "Lua profiler registry initialization failed");
+            } else if (!install_drawscene_hook()) {
                 cocos_debug_telemetry_set_state(COCOS_DEBUG_IPC_STATE_ERROR, "C++ frame hook install failed");
             } else {
                 install_plistfile_release_stub();
@@ -1690,6 +1713,11 @@ static DWORD WINAPI thread(LPVOID u) {
     profiler_api.getstack = (CocosDebugLuaGetStackFn)g_GS;
     profiler_api.intern_method = cocos_debug_telemetry_intern_method;
     profiler_api.emit_event = cocos_debug_telemetry_emit_lua_event;
+    profiler_api.track_thread = cocos_debug_lua_profiler_vm_track_thread;
+    profiler_api.thread_alive = cocos_debug_lua_profiler_vm_thread_alive;
+    profiler_api.on_owner_thread = cocos_debug_lua_profiler_vm_on_owner_thread;
+    profiler_api.lookup_function = cocos_debug_lua_profiler_vm_lookup_function;
+    profiler_api.cache_function = cocos_debug_lua_profiler_vm_cache_function;
     if (!cocos_debug_lua_profiler_init(&profiler_api)) {
         cocos_debug_telemetry_set_state(
             COCOS_DEBUG_IPC_STATE_ERROR, "precise Lua profiler init failed");

@@ -17,6 +17,10 @@ int cocos_debug_lua_api_hooks_install(void *lua_resume_address,
                                void *lua_call_address);
 void cocos_debug_lua_api_hooks_remove(void);
 
+#ifdef COCOS_DEBUG_LUA_API_HOOKS_TESTING
+void cocos_debug_lua_api_hooks_set_after_patch(void (*callback)(void *));
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -893,7 +893,9 @@ static int create_session_mapping(DWORD pid, CocosDebugInjectionSession *session
             return 2;
         }
     }
-    memset(ipc, 0, sizeof(*ipc));
+    /* New pagefile-backed mappings are already zeroed. */
+    if (create_error == ERROR_ALREADY_EXISTS)
+        memset(ipc, 0, sizeof(*ipc));
     QueryPerformanceFrequency(&freq);
     ipc->header.magic = COCOS_DEBUG_IPC_MAGIC;
     ipc->header.version = COCOS_DEBUG_IPC_VERSION;
@@ -920,30 +922,14 @@ static int create_session_mapping(DWORD pid, CocosDebugInjectionSession *session
 }
 
 
-static void cleanup_stale_profiler_dlls(const char *temp_dir) {
-    WIN32_FIND_DATAA data;
-    HANDLE find;
-    char pattern[MAX_PATH];
-    char path[MAX_PATH];
-    int deleted = 0;
-    if (!temp_dir || !temp_dir[0]) return;
-    _snprintf(pattern, sizeof(pattern), "%scocos_debug_profiler_*.dll", temp_dir);
-    find = FindFirstFileA(pattern, &data);
-    if (find == INVALID_HANDLE_VALUE) return;
-    do {
-        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        _snprintf(path, sizeof(path), "%s%s", temp_dir, data.cFileName);
-        if (DeleteFileA(path)) deleted++;
-    } while (FindNextFileA(find, &data) && deleted < 64);
-    FindClose(find);
-}
-
 static int inject_dll(HANDLE hp, DWORD pid, char *error, int error_cap) {
     char temp_dir[MAX_PATH], dll_path[MAX_PATH];
     FILE *file;
     LPVOID remote;
     HANDLE thread;
     DWORD exit_code = 0;
+    DWORD wait_result;
+    BOOL exit_code_ok;
     SIZE_T path_size;
     LPTHREAD_START_ROUTINE load_library;
 
@@ -951,7 +937,6 @@ static int inject_dll(HANDLE hp, DWORD pid, char *error, int error_cap) {
         set_error(error, error_cap, "GetTempPath failed");
         return 0;
     }
-    cleanup_stale_profiler_dlls(temp_dir);
     _snprintf(dll_path, sizeof(dll_path), "%scocos_debug_profiler_%lu_%lu.dll",
               temp_dir, (unsigned long)pid, (unsigned long)GetTickCount());
     file = fopen(dll_path, "wb");
@@ -982,12 +967,20 @@ static int inject_dll(HANDLE hp, DWORD pid, char *error, int error_cap) {
         set_error(error, error_cap, "CreateRemoteThread failed");
         return 0;
     }
-    WaitForSingleObject(thread, 15000);
-    GetExitCodeThread(thread, &exit_code);
+    wait_result = WaitForSingleObject(thread, 15000);
+    if (wait_result != WAIT_OBJECT_0) {
+        /* The target may still be using both the path and the DLL file. */
+        CloseHandle(thread);
+        MoveFileExA(dll_path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        set_error(error, error_cap,
+                  "DLL load did not complete; restart target before retrying");
+        return 0;
+    }
+    exit_code_ok = GetExitCodeThread(thread, &exit_code);
     CloseHandle(thread);
     VirtualFreeEx(hp, remote, 0, MEM_RELEASE);
     if (!DeleteFileA(dll_path)) MoveFileExA(dll_path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
-    if (!exit_code) {
+    if (!exit_code_ok || !exit_code) {
         set_error(error, error_cap, "LoadLibrary failed in target");
         return 0;
     }

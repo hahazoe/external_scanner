@@ -231,6 +231,45 @@ static void test_concurrent_union(void) {
     expect_identity("union", &frame);
 }
 
+static void test_many_thread_intervals(void) {
+    lua_State *a = (lua_State *)(uintptr_t)0x110000;
+    lua_State *b = (lua_State *)(uintptr_t)0x120000;
+    lua_State *c = (lua_State *)(uintptr_t)0x130000;
+    CocosDebugLuaProfilerFrame frame;
+    int i;
+    reset_profiler();
+    for (i = 0; i < 32; i++)
+        cocos_debug_lua_profiler_register_thread(
+            (lua_State *)(uintptr_t)(0x110000 + i * 0x10000));
+    g_clock = 20000;
+    cocos_debug_lua_profiler_frame_begin(6);
+    g_clock = 20010;
+    cocos_debug_lua_profiler_test_call(a, 1, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock = 20020;
+    cocos_debug_lua_profiler_test_call(b, 2, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock = 20030;
+    cocos_debug_lua_profiler_test_return(a, 0);
+    g_clock = 20050;
+    cocos_debug_lua_profiler_test_return(b, 0);
+    g_clock = 20055;
+    cocos_debug_lua_profiler_test_call(c, 3, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock = 20065;
+    cocos_debug_lua_profiler_test_return(c, 0);
+    g_clock = 20070;
+    cocos_debug_lua_profiler_test_call(a, 1, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock = 20080;
+    cocos_debug_lua_profiler_test_call(b, 2, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock = 20090;
+    cocos_debug_lua_profiler_test_return(a, 0);
+    g_clock = 20100;
+    cocos_debug_lua_profiler_test_return(b, 0);
+    g_clock = 20110;
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_close("many intervals.wall", frame.lua_wall_ms, 80.0);
+    expect_close("many intervals.cpu", frame.lua_cpu_ms, 100.0);
+    expect_identity("many intervals", &frame);
+}
+
 static void test_frame_outside_excluded(void) {
     lua_State *L = (lua_State *)(uintptr_t)0x60000;
     CocosDebugLuaProfilerFrame frame;
@@ -246,6 +285,7 @@ static void test_frame_outside_excluded(void) {
     cocos_debug_lua_profiler_frame_end(&frame);
     a = find_method(&frame, 1);
     expect_close("outside.wall", frame.lua_wall_ms, 20.0);
+    expect_close("outside.carry", frame.lua_outside_ms, 10.0);
     expect_close("outside.cpu", frame.lua_cpu_ms, 20.0);
     expect_identity("outside", &frame);
     if (!a) {
@@ -256,6 +296,71 @@ static void test_frame_outside_excluded(void) {
         expect_u32("outside.completed", a->calls_completed, 0);
         expect_u32("outside.active", a->active_at_end, 1);
     }
+}
+
+static void test_gap_spans_pause_and_frame_boundary(void) {
+    lua_State *L = (lua_State *)(uintptr_t)0x66000;
+    CocosDebugLuaProfilerFrame frame;
+    reset_profiler();
+    cocos_debug_lua_profiler_register_thread(L);
+    g_clock = 0;
+    cocos_debug_lua_profiler_frame_begin(1);
+    cocos_debug_lua_profiler_test_call(L, 1, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock = 10;
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_close("zero-origin.wall", frame.lua_wall_ms, 10);
+    g_clock = 15;
+    cocos_debug_lua_profiler_pause_accounting();
+    g_clock = 18;
+    cocos_debug_lua_profiler_pause_accounting();
+    g_clock = 22;
+    cocos_debug_lua_profiler_resume_accounting();
+    g_clock = 30;
+    cocos_debug_lua_profiler_resume_accounting();
+    g_clock = 40;
+    cocos_debug_lua_profiler_frame_begin(2);
+    g_clock = 45;
+    cocos_debug_lua_profiler_test_return(L, 0);
+    g_clock = 55;
+    cocos_debug_lua_profiler_frame_end(&frame);
+    /* Outside: [10,15) + [30,40). Inside: [40,45). */
+    expect_close("gap.outside", frame.lua_outside_ms, 15);
+    expect_close("gap.cpu", frame.lua_cpu_ms, 5);
+    expect_close("gap.wall", frame.lua_wall_ms, 5);
+    expect_identity("gap", &frame);
+}
+
+static void test_vm_only_parent(int protected_call) {
+    lua_State *parent = (lua_State *)(uintptr_t)0x88000;
+    lua_State *child = (lua_State *)(uintptr_t)0x89000;
+    CocosDebugLuaProfilerFrame frame;
+    int token = 0;
+    reset_profiler();
+    cocos_debug_lua_profiler_register_thread(parent);
+    cocos_debug_lua_profiler_register_thread(child);
+    g_clock = 100;
+    cocos_debug_lua_profiler_frame_begin(1);
+    if (protected_call)
+        token = cocos_debug_lua_profiler_protected_enter(parent);
+    else
+        cocos_debug_lua_profiler_call_enter(parent);
+    g_clock = 110;
+    cocos_debug_lua_profiler_resume_enter(child);
+    cocos_debug_lua_profiler_test_call(child, 2, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock = 140;
+    cocos_debug_lua_profiler_test_return(child, 0);
+    cocos_debug_lua_profiler_resume_leave(child, 0);
+    g_clock = 150;
+    if (protected_call)
+        cocos_debug_lua_profiler_protected_leave(parent, token, 0);
+    else
+        cocos_debug_lua_profiler_call_leave(parent);
+    g_clock = 190;
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_close("vm-parent.script", frame.lua_script_self_ms, 30);
+    expect_close("vm-parent.c", frame.lua_c_self_ms, 20);
+    expect_close("vm-parent.wall", frame.lua_wall_ms, 50);
+    expect_identity("vm-parent", &frame);
 }
 
 static void test_resume_does_not_double_count_parent(void) {
@@ -399,7 +504,7 @@ static void test_protected_error_unwind(void) {
     /* Each dead frame keeps the time it actually ran; we no longer fold
        inner self into the outer method (that mixed C vs Lua). */
     expect_close("unwind.chain.self", chain_root->self_ms, 20.0);
-    expect_close("unwind.chain.inclusive", chain_root->inclusive_ms, 0.0);
+    expect_close("unwind.chain.inclusive", chain_root->inclusive_ms, 50.0);
     expect_u32("unwind.chain.started", chain_root->calls_started, 1);
     expect_u32("unwind.chain.completed", chain_root->calls_completed, 0);
     if (!dead_inner) {
@@ -407,7 +512,7 @@ static void test_protected_error_unwind(void) {
         g_failures++;
     } else {
         expect_close("unwind.inner.self", dead_inner->self_ms, 30.0);
-        expect_close("unwind.inner.inclusive", dead_inner->inclusive_ms, 0.0);
+        expect_close("unwind.inner.inclusive", dead_inner->inclusive_ms, 30.0);
     }
     expect_close("unwind.after.inclusive", after->inclusive_ms, 20.0);
     expect_close("unwind.after.self", after->self_ms, 20.0);
@@ -487,7 +592,121 @@ static void test_empty_stack_vm_is_c(void) {
     }
     expect_close("vm.lua.self", lua_fn->self_ms, 30.0);
     expect_close("vm.bucket.self", vm->self_ms, 30.0);
+    expect_close("vm.bucket.inclusive", vm->inclusive_ms, 30.0);
     expect_u32("vm.bucket.kind", vm->kind, COCOS_DEBUG_IPC_LUA_METHOD_C);
+}
+
+static void test_many_methods(void) {
+    lua_State *L = (lua_State *)(uintptr_t)0xd0000;
+    CocosDebugLuaProfilerFrame frame;
+    uint32_t i;
+    reset_profiler();
+    cocos_debug_lua_profiler_register_thread(L);
+    g_clock = 11000;
+    cocos_debug_lua_profiler_frame_begin(13);
+    for (i = 1; i <= COCOS_DEBUG_IPC_NAMED_METHOD_CAP; i++) {
+        cocos_debug_lua_profiler_test_call(L, i, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+        g_clock++;
+        cocos_debug_lua_profiler_test_return(L, 0);
+    }
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_u32("many-methods.count", frame.method_count, COCOS_DEBUG_IPC_NAMED_METHOD_CAP);
+    expect_u32("many-methods.limited",
+               frame.flags & COCOS_DEBUG_IPC_FRAME_METHOD_LIMITED, 0);
+    expect_identity("many-methods", &frame);
+    /* Reused accumulator slots must not carry totals into the next frame. */
+    cocos_debug_lua_profiler_frame_begin(14);
+    cocos_debug_lua_profiler_test_call(L, COCOS_DEBUG_IPC_NAMED_METHOD_CAP,
+                                      COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock += 3;
+    cocos_debug_lua_profiler_test_return(L, 0);
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_u32("many-methods.next.count", frame.method_count, 1);
+    expect_close("many-methods.next.cpu", frame.lua_cpu_ms, 3);
+    expect_identity("many-methods.next", &frame);
+}
+
+static void test_method_overflow(void) {
+    lua_State *a = (lua_State *)(uintptr_t)0xe0000;
+    lua_State *b = (lua_State *)(uintptr_t)0xf0000;
+    CocosDebugLuaProfilerFrame frame;
+    const CocosDebugIpcMethodSample *lua, *c, *named;
+    uint32_t i;
+    reset_profiler();
+    cocos_debug_lua_profiler_register_thread(a);
+    cocos_debug_lua_profiler_register_thread(b);
+    g_clock = 25000;
+    cocos_debug_lua_profiler_frame_begin(15);
+    for (i = 1; i <= COCOS_DEBUG_IPC_NAMED_METHOD_CAP; i++) {
+        cocos_debug_lua_profiler_test_call(a, i, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+        g_clock++;
+        cocos_debug_lua_profiler_test_return(a, 0);
+    }
+    cocos_debug_lua_profiler_test_call(b, COCOS_DEBUG_IPC_NAMED_METHOD_CAP + 1,
+                                      COCOS_DEBUG_IPC_LUA_METHOD_C, 0);
+    g_clock += 7;
+    cocos_debug_lua_profiler_test_return(b, 0);
+    cocos_debug_lua_profiler_test_call(b, 1, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock += 3;
+    cocos_debug_lua_profiler_test_return(b, 0);
+    /* Method ID zero represents a call whose name could not be interned. */
+    cocos_debug_lua_profiler_test_call(b, 0, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock += 11;
+    cocos_debug_lua_profiler_test_return(b, 0);
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_u32("overflow.count", frame.method_count, COCOS_DEBUG_IPC_METHOD_CAP);
+    expect_u32("overflow.reason", frame.flags & COCOS_DEBUG_IPC_FRAME_METHOD_REASON_MASK,
+               COCOS_DEBUG_IPC_FRAME_METHOD_FRAME_FULL);
+    expect_identity("overflow", &frame);
+    named = find_method(&frame, 1);
+    lua = find_method(&frame, COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_LUA);
+    c = find_method(&frame, COCOS_DEBUG_IPC_METHOD_UNATTRIBUTED_C);
+    if (!named || !lua || !c) {
+        g_failures++;
+        return;
+    }
+    expect_close("overflow.existing self", named->self_ms, 4);
+    expect_u32("overflow.existing calls", named->calls_started, 2);
+    expect_close("overflow Lua self", lua->self_ms, 11);
+    expect_close("overflow C self", c->self_ms, 7);
+    expect_u32("overflow no fabricated calls", lua->calls_started + c->calls_started, 0);
+
+    cocos_debug_lua_profiler_frame_begin(16);
+    cocos_debug_lua_profiler_test_call(b, 0, COCOS_DEBUG_IPC_LUA_METHOD_C, 0);
+    g_clock += 13;
+    cocos_debug_lua_profiler_test_return(b, 0);
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_u32("unresolved.count", frame.method_count, 1);
+    expect_u32("unresolved.reason", frame.flags & COCOS_DEBUG_IPC_FRAME_METHOD_REASON_MASK,
+               COCOS_DEBUG_IPC_FRAME_METHOD_UNRESOLVED);
+    expect_identity("unresolved", &frame);
+}
+
+static void test_clear_keeps_call_boundaries(void) {
+    lua_State *L = (lua_State *)(uintptr_t)0xe0000;
+    CocosDebugLuaProfilerFrame frame;
+    const CocosDebugIpcMethodSample *method;
+    int token;
+    reset_profiler();
+    cocos_debug_lua_profiler_register_thread(L);
+    g_clock = 14000;
+    token = cocos_debug_lua_profiler_protected_enter(L);
+    cocos_debug_lua_profiler_frame_begin(15);
+    cocos_debug_lua_profiler_test_call(L, 1, COCOS_DEBUG_IPC_LUA_METHOD_LUA, 0);
+    g_clock += 10;
+    cocos_debug_lua_profiler_clear();
+    cocos_debug_lua_profiler_frame_begin(16);
+    g_clock += 7;
+    cocos_debug_lua_profiler_test_return(L, 0);
+    g_clock += 3;
+    cocos_debug_lua_profiler_protected_leave(L, token, 0);
+    g_clock += 5;
+    cocos_debug_lua_profiler_frame_end(&frame);
+    expect_close("clear.cpu", frame.lua_cpu_ms, 10);
+    expect_identity("clear", &frame);
+    method = find_method(&frame, 1);
+    if (!method) g_failures++;
+    else expect_close("clear.inclusive", method->inclusive_ms, 7);
 }
 
 int main(void) {
@@ -506,12 +725,19 @@ int main(void) {
     test_lua_and_c_split();
     test_yield_and_cross_frame();
     test_concurrent_union();
+    test_many_thread_intervals();
     test_frame_outside_excluded();
+    test_gap_spans_pause_and_frame_boundary();
+    test_vm_only_parent(0);
+    test_vm_only_parent(1);
     test_resume_does_not_double_count_parent();
     test_two_root_calls_in_one_frame();
     test_protected_error_unwind();
     test_outside_window_lua();
     test_empty_stack_vm_is_c();
+    test_many_methods();
+    test_method_overflow();
+    test_clear_keeps_call_boundaries();
     cocos_debug_lua_profiler_shutdown();
     if (g_failures) {
         fprintf(stderr, "[FAIL] %d assertions\n", g_failures);

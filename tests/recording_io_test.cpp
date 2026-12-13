@@ -170,6 +170,37 @@ static void test_round_trip(const char *path) {
     }
 }
 
+static void test_long_recording(const char *path) {
+    const size_t count = 15001;
+    FrameQueue queue;
+    std::deque<FrameSnapshot> history, loaded;
+    std::string error;
+    for (size_t i = 0; i < count; ++i) {
+        FrameSnapshot frame;
+        frame.publish_sequence = i + 1;
+        frame.lua_frame_index = (uint32_t)(i + 1);
+        frame.lua_methods.resize(1);
+        frame.lua_methods[0].name = cocos_debug_pool_intern("long_recording");
+        frame.lua_methods[0].calls_started = (uint32_t)i;
+        queue.push(std::move(frame));
+    }
+    CHECK(queue.size() == count, "ingest keeps more than 10000 frames");
+    CHECK(queue.popBatch(&history, 4096) == 4096, "live batch");
+    CHECK(queue.popBatch(&history, queue.size()) == count - 4096, "stop drains backlog");
+    CHECK(queue.size() == 0 && history.size() == count, "full history retained");
+    CHECK(cocos_debug_save_recording(path, history, NULL, &error), "save long recording");
+    CHECK(cocos_debug_load_recording(path, &loaded, NULL, &error), "load long recording");
+    CHECK(loaded.size() == count, "all frames round-trip");
+    for (size_t i = 0; i < loaded.size(); ++i) {
+        const FrameSnapshot &frame = loaded[i];
+        if (frame.publish_sequence != i + 1 || frame.lua_frame_index != i + 1 ||
+            frame.lua_methods.size() != 1 || frame.lua_methods[0].calls_started != i) {
+            CHECK(false, "long recording frame order and payload");
+            break;
+        }
+    }
+}
+
 static void create_old_recording(const char *path, uint32_t version) {
     static const char magic[8] =
         {'C', 'C', 'D', 'B', 'R', 'E', 'C', '1'};
@@ -249,6 +280,7 @@ int main(void) {
     const char *v7 = "build\\generated\\recording_v7_test.cocosdbg";
     const char *bad = "build\\generated\\recording_bad_test.cocosdbg";
     test_round_trip(current);
+    test_long_recording(current);
     test_old_version_rejected(old);
     test_v7_process_memory_defaults(v7);
     test_bad_magic(bad);

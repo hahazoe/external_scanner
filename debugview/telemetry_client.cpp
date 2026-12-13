@@ -99,6 +99,15 @@ void TelemetryClient::stopIngest() {
     InterlockedExchange(&ingest_running_, 0);
 }
 
+void TelemetryClient::flushStoppedRecording() {
+    /* Stop publishes the last frame before clearing the recording flag.
+       Read that final IPC batch with exclusive access to the ingest cursor. */
+    const bool running = ingest_thread_ != NULL;
+    if (running) stopIngest();
+    pollIpcOnce();
+    if (running) startIngest();
+}
+
 DWORD WINAPI TelemetryClient::ingestThreadMain(LPVOID param) {
     TelemetryClient *self = (TelemetryClient *)param;
     self->ingestLoop();
@@ -118,7 +127,7 @@ void TelemetryClient::ingestLoop() {
     }
 }
 
-size_t TelemetryClient::consumeFrames(std::vector<FrameSnapshot> *out, size_t max_n) {
+size_t TelemetryClient::consumeFrames(std::deque<FrameSnapshot> *out, size_t max_n) {
     return queue_.popBatch(out, max_n);
 }
 
@@ -348,7 +357,7 @@ bool TelemetryClient::pollIpcOnce() {
             snapshot.lua_lines.push_back(item);
         }
         cocos_debug_fill_scene_render(&snapshot);
-        queue_.push(snapshot);
+        queue_.push(std::move(snapshot));
         any = true;
     }
     last_sequence_ = writer;

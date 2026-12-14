@@ -23,7 +23,7 @@ local script_dir = abspath(dirname(script_path))
 local repo_root = abspath(script_dir .. "\\..\\..")
 local out_root = (repo_root .. "\\build\\generated\\yzst_luac"):gsub("\\", "/")
 
-local ROOT = os.getenv("YZST_LUA_ROOT") or "E:/YZST_lua_decrypted"
+local ROOT = os.getenv("YZST_LUA_ROOT") or "E:/YSZT_lua_decrypted"
 ROOT = ROOT:gsub("\\", "/")
 local src = ROOT .. "/src"
 

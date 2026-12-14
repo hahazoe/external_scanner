@@ -26,8 +26,8 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
-DECRYPT_PY = r"E:\YZST_lua_decrypted\decrypt_yszt_lua.py"
-DEFAULT_LUA_ROOT = os.environ.get("YZST_LUA_ROOT", r"E:\YZST_lua_decrypted")
+DECRYPT_PY = r"E:\YSZT_lua_decrypted\decrypt_yszt_lua.py"
+DEFAULT_LUA_ROOT = os.environ.get("YZST_LUA_ROOT", r"E:\YSZT_lua_decrypted")
 DEFAULT_OUT = os.environ.get(
     "YZST_TRIPLE_OUT",
     os.path.join(REPO_ROOT, "build", "generated", "yzst_triple"),

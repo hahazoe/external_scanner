@@ -11,9 +11,9 @@ import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
-DECRYPT_PY = r"E:\YZST_lua_decrypted\decrypt_yszt_lua.py"
+DECRYPT_PY = r"E:\YSZT_lua_decrypted\decrypt_yszt_lua.py"
 GAME_ROOT = os.environ.get("YZST_GAME_ROOT", r"E:\YZST")
-LUA_ROOT = os.environ.get("YZST_LUA_ROOT", r"E:\YZST_lua_decrypted")
+LUA_ROOT = os.environ.get("YZST_LUA_ROOT", r"E:\YSZT_lua_decrypted")
 SRC = os.path.join(LUA_ROOT, "src")
 LUAC32 = os.environ.get(
     "LUAC32_EXE",

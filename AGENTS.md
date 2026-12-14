@@ -6,11 +6,11 @@
 
 - 分析 `.cocosdbg`、`cocosdbg_capture_*`、Lua 卡顿、截图或前后复测时，先读 [cocosdbg-perf-analysis](.agents/skills/cocosdbg-perf-analysis/SKILL.md)。该目录包含完整的脚本与参考资料。只做离线分析时，保留原始录制和游戏文件，报告写入 `build/generated/perf/`。
 - 修改录制协议时，同时核对 [序列化实现](debugview/recording_io.cpp)、[Python 读取器](.agents/skills/cocosdbg-perf-analysis/scripts/cocosdbg_reader.py) 和 [格式说明](.agents/skills/cocosdbg-perf-analysis/references/format.md)。录制版本与 [IPC 版本](common/profiler_ipc.h) 分开维护。
-- 需要调查历史设计、旧录制或崩溃报告时，从[项目记录索引](.agents/memory/README.md)选择相关条目。记录描述的是当时的环境，遇到差异时核对当前代码、测试和录制。
 
 ## 开发和验证
 
 - 本项目面向 Windows 32 位 Cocos2d-x 和 Lua 5.1。原生构建及自测入口为 [build.bat](build.bat)，Lua 源码目录为 `../Lua_5_1_4/src`。改动原生代码后检查相关自测结果。
+- 性能分析技能和 `tools/bench_config_load/` 使用的 YSZT “解密后的源码”默认位于 `E:/YSZT_lua_decrypted`，逻辑在 `src/`，UI 在 `res/`。沿用 `YZST_LUA_ROOT` 环境变量，分析时可用 `--source-root` 指定根目录。
 - 帧内计时应满足 Lua CPU 约等于脚本独占与 C 独占之和，也应约等于各方法独占之和。帧外时间单独统计。嵌套阶段不能重复累加或扣减。
 - Python 离线分析使用 Python 3.9 及以上版本和标准库。修改脚本后运行 `python -m unittest discover -s tests -p test_cocosdbg_perf.py`。
 - 共享规则维护在本文件。技能按 `.agents/skills/<名称>/SKILL.md` 组织，保留 YAML 的 `name` 和 `description`。脚本和资料放在同级 `scripts/` 与 `references/`。避免创建多份同名技能。

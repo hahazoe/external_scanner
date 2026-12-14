@@ -6,7 +6,7 @@ Usage (from anywhere):
   python deploy_config_bytecode.py
 Env:
   YZST_GAME_ROOT   default E:/YZST
-  YZST_LUA_ROOT    default E:/YZST_lua_decrypted
+  YZST_LUA_ROOT    default E:/YSZT_lua_decrypted
   LUAC32_EXE       default ../../../Lua_5_1_4/src/luac32.exe
 """
 
@@ -21,13 +21,13 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 DECRYPT_PY = os.path.abspath(os.path.join(
-    REPO_ROOT, "..", "..", "YZST_lua_decrypted", "decrypt_yszt_lua.py"))
+    REPO_ROOT, "..", "..", "YSZT_lua_decrypted", "decrypt_yszt_lua.py"))
 # Prefer sibling of Desktop/lua_debug layout
 if not os.path.isfile(DECRYPT_PY):
-    DECRYPT_PY = r"E:\YZST_lua_decrypted\decrypt_yszt_lua.py"
+    DECRYPT_PY = r"E:\YSZT_lua_decrypted\decrypt_yszt_lua.py"
 
 GAME_ROOT = os.environ.get("YZST_GAME_ROOT", r"E:\YZST")
-LUA_ROOT = os.environ.get("YZST_LUA_ROOT", r"E:\YZST_lua_decrypted")
+LUA_ROOT = os.environ.get("YZST_LUA_ROOT", r"E:\YSZT_lua_decrypted")
 SRC = os.path.join(LUA_ROOT, "src")
 LUAC32 = os.environ.get(
     "LUAC32_EXE",

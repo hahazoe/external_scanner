@@ -302,9 +302,9 @@ int main(int argc, char **argv) {
            1);
 
   /* 3) official decrypted-like: read game encrypted, but we need decrypted.
-     Use E:\\YZST_lua_decrypted source. */
+     Use E:\\YSZT_lua_decrypted source. */
   try_file(L, "official SOURCE tbx/achieves.lua",
-           "E:\\YZST_lua_decrypted\\src\\tbx\\achieves.lua", 0);
+           "E:\\YSZT_lua_decrypted\\src\\tbx\\achieves.lua", 0);
 
   /* 4) our compiled bytecode for same module if present */
   try_file(L, "our BYTECODE tbx/achieves.luac",
@@ -314,7 +314,7 @@ int main(int argc, char **argv) {
 
   /* 5) Config sample */
   try_file(L, "official SOURCE Config/AIConfig.lua",
-           "E:\\YZST_lua_decrypted\\src\\Config\\AIConfig.lua", 0);
+           "E:\\YSZT_lua_decrypted\\src\\Config\\AIConfig.lua", 0);
   try_file(L, "our BYTECODE Config/AIConfig.luac",
            "C:\\Users\\xuhao2\\Desktop\\lua_debug\\external_scanner\\build\\"
            "generated\\yzst_luac32\\Config\\AIConfig.luac",
@@ -322,14 +322,14 @@ int main(int argc, char **argv) {
 
   /* 6) ProtoLua */
   try_file(L, "official SOURCE ProtoLua/protobuf.lua",
-           "E:\\YZST_lua_decrypted\\src\\app\\net\\ProtoLua\\protobuf.lua", 0);
+           "E:\\YSZT_lua_decrypted\\src\\app\\net\\ProtoLua\\protobuf.lua", 0);
   try_file(L, "our BYTECODE ProtoLua/protobuf.luac",
            "C:\\Users\\xuhao2\\Desktop\\lua_debug\\external_scanner\\build\\"
            "generated\\yzst_luac32\\app\\net\\ProtoLua\\protobuf.luac",
            0);
 
   /* 7) main */
-  try_file(L, "official SOURCE main.lua", "E:\\YZST_lua_decrypted\\src\\main.lua",
+  try_file(L, "official SOURCE main.lua", "E:\\YSZT_lua_decrypted\\src\\main.lua",
            0);
   try_file(L, "our BYTECODE main.luac",
            "C:\\Users\\xuhao2\\Desktop\\lua_debug\\external_scanner\\build\\"

@@ -1,4 +1,4 @@
-"""Streaming capture aggregation. Flat frame columns, no retained frame detail."""
+"""Streaming capture aggregation. Retain numeric columns and sparse Lua series."""
 import csv
 import heapq
 import math
@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from contextlib import ExitStack
 
 from cocosdbg_reader import header, iter_frames
+from opportunities import Opportunities
 
 SCHEMA = "cocosdbg-perf/1"
 FLAGS = ("EVENT_DROPPED METHOD_LIMITED THREAD_LIMITED LINE_LIMITED LINE_CAPTURED "
@@ -93,7 +94,7 @@ def watch_stats(expr, data, periods):
                 active_ms=describe(active), peak_seq=seq)
 
 
-def collect(path, dest, watch, spike_ms=50., window=30.):
+def collect(path, dest, watch, spike_ms=50., window=30., *, coverage=.9, low_ms=None, source_root=None):
     version, n = header(path)
     if not n:
         raise ValueError("录制没有帧")
@@ -103,6 +104,7 @@ def collect(path, dest, watch, spike_ms=50., window=30.):
     for key, expr in watch.items():
         selectors[expr].append(key)
     method_rows = {}
+    opportunities = Opportunities()
     native = defaultdict(lambda: [0., 0, 0., 0])
     lines = defaultdict(lambda: [0., 0])
     name_cache = {}
@@ -142,7 +144,9 @@ def collect(path, dest, watch, spike_ms=50., window=30.):
 
             per = {}
             script = c = 0.
-            for name, kind, _, own, incl, ms, mi, calls, _, _ in frame["lua_methods"]:
+            for name, kind, method_flags, own, incl, ms, mi, calls, _, _ in frame["lua_methods"]:
+                if not math.isfinite(own + incl + ms + mi) or min(own, incl, ms, mi) < 0:
+                    raise ValueError(f"帧 {seq} 的方法计时无效")
                 entry = name_cache.get(name)
                 if entry is None:
                     row = [kind, 0, 0, 0., 0., 0., 0., 0., 0., None, None]
@@ -152,8 +156,11 @@ def collect(path, dest, watch, spike_ms=50., window=30.):
                         matched[label].add(name)
                         if len(matched[label]) > 1:
                             ambiguous.add(label)
-                    entry = name_cache[name] = (row, keys)
-                row, keys = entry
+                    samples = opportunities.method(name, kind, method_flags)
+                    entry = name_cache[name] = (row, keys, samples)
+                row, keys, samples = entry
+                if samples is not None:
+                    samples.add(index, calls, own, incl)
                 row[1] += calls
                 row[2] += 1
                 row[3] += own
@@ -177,11 +184,11 @@ def collect(path, dest, watch, spike_ms=50., window=30.):
                         per[key] = a + calls, b + incl, d + own
                     else:
                         per[key] = calls, incl, own
-            if not math.isfinite(script + c):
-                raise ValueError(f"帧 {seq} 的方法计时无效")
-            errors["cpu"] = max(errors["cpu"], abs(frame["cpu_ms"] - frame["script_ms"] - frame["c_ms"]))
-            errors["script"] = max(errors["script"], abs(script - frame["script_ms"]))
-            errors["c"] = max(errors["c"], abs(c - frame["c_ms"]))
+            deviations = dict(cpu=abs(frame["cpu_ms"] - frame["script_ms"] - frame["c_ms"]),
+                              script=abs(script - frame["script_ms"]), c=abs(c - frame["c_ms"]))
+            for key, delta in deviations.items():
+                errors[key] = max(errors[key], delta)
+            opportunities.frame(index, frame, max(deviations.values()))
 
             cpp = {m["name"]: m for m in frame["cpp_methods"]}
             for name, m in cpp.items():
@@ -275,6 +282,7 @@ def collect(path, dest, watch, spike_ms=50., window=30.):
     if "map" in ambiguous:
         anchors.clear()
     return dict(schema=SCHEMA, capture=path.name, size=path.stat().st_size, version=version,
+                optimization=opportunities.finish(dest, sequence, times, columns, coverage, low_ms, source_root),
                 n=n, seconds=seconds, fps=n/seconds, span_s=times[-1]+periods[-1]/1000,
                 discontinuities=len(gaps), gap_examples=gaps[:10], flags=dict(flag_counts),
                 errors=errors, lines=line_count, events=event_count, stages=dict(stage_hits),

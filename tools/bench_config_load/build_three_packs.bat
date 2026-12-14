@@ -5,7 +5,7 @@ cd /d "%~dp0"
 set "PYTHON=E:\msys64\mingw64\bin\python.exe"
 if not defined LJ_EXE set "LJ_EXE=%~dp0..\..\..\LuaJIT\src\luajit.exe"
 if not defined LUAC32_EXE set "LUAC32_EXE=%~dp0..\..\..\Lua_5_1_4\src\luac32.exe"
-if not defined YZST_LUA_ROOT set "YZST_LUA_ROOT=E:\YZST_lua_decrypted"
+if not defined YZST_LUA_ROOT set "YZST_LUA_ROOT=E:\YSZT_lua_decrypted"
 if not defined YZST_TRIPLE_OUT set "YZST_TRIPLE_OUT=%~dp0..\..\build\generated\yzst_triple"
 
 if not exist "%PYTHON%" (

@@ -184,7 +184,7 @@ static int load_api(HMODULE h) {
 int main(int argc, char **argv) {
   const char *dll = argc > 1 ? argv[1] : "E:\\YZST\\liblua.dll";
   const char *tree_root =
-      argc > 2 ? argv[2] : "E:\\YZST_lua_decrypted\\src";
+      argc > 2 ? argv[2] : "E:\\YSZT_lua_decrypted\\src";
   const char *mode = argc > 3 ? argv[3] : "source";
   const char *log_path =
       argc > 4 ? argv[4]

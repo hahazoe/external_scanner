@@ -1,5 +1,5 @@
 """Render reports from persisted metrics only."""
-from capture_metrics import STAGES
+from capture_metrics import symbol
 
 
 def fmt(x):
@@ -35,20 +35,158 @@ def quality(d):
     return note
 
 
+def location(row):
+    src = row["source"]
+    if not src.get("path"):
+        return src["status"]
+    if not src.get("line"):
+        return f'{src["path"]}:{src["recorded"]}（{src["status"]}）'
+    drift = "" if src["line"] == src["recorded"] else f'（录制 {src["recorded"]}，需核对）'
+    if src.get("inferred"):
+        drift += "（按文件名推断）"
+    return f'{src["path"]}:{src["line"]}{drift}'
+
+
+def review_prompt(row):
+    hints = row["source"].get("hints")
+    if hints:
+        return "。".join(hints)
+    if "peak" in row:
+        peak = row["peak"]
+        if not peak["calls"]:
+            return "跨帧执行，回查前帧入口"
+        if not peak["base_calls"]:
+            return "对照调用中位数为零，核对触发条件与批量工作"
+        if peak["calls"] > peak["base_calls"] * 1.5:
+            return "调用量抬升，核对对象数、批处理和重复触发"
+        return "核对单次工作量、输入规模及分支"
+    return "按对象数归一化，检查重复查询" if row["calls_per_frame"] > 1 else "核对无状态变化时能否跳过"
+
+
+def review_queue(o):
+    """Shortlist concrete source checks. Business-level deduplication needs source review."""
+    steady = o["steady"] if o["normal"] >= 30 else []
+    steady = sorted(steady, key=lambda r: not r["source"].get("specific"))
+    spikes = sorted(o["spikes"], key=lambda r: (not r.get("sites"), not r["material"]))
+    selected, names, peaks = [], set(), set()
+
+    def pick(rows, limit):
+        for r in rows:
+            if len(selected) >= limit:
+                break
+            src = r["source"]
+            if src.get("line") != src.get("recorded") or not src.get("hints"):
+                continue
+            key = (src["path"], src["line"])
+            peak = r.get("peak", {}).get("seq")
+            if key in names or peak in peaks:
+                continue
+            selected.append(r)
+            names.add(key)
+            if peak is not None:
+                peaks.add(peak)
+
+    pick(steady, 2)
+    pick(spikes, 5)
+    pick(steady, 5)
+    return selected
+
+
+def priorities(a, o):
+    rows = review_queue(o)
+    if not rows:
+        return
+    a += ["", f"## 优先复查的 {len(rows)} 项 Lua 操作", "",
+          "先按实测开销筛选，再核对当前源码定义与操作。以下是文本匹配线索，需要确认实际走到的分支和输入。"]
+    for n, r in enumerate(rows, 1):
+        if "peak" in r:
+            p = r["peak"]
+            evidence = (f'low 帧 {p["seq"]}，相对邻近对照中位数，调用从 {p["base_calls"]:g} 次变为 '
+                        f'{p["calls"]} 次，独占从 {p["base_ms"]:.3f} 增至 {p["ms"]:.3f} ms。'
+                        f'共在 {r["episodes"]} 段命中。')
+            if r.get("sites"):
+                site = r["sites"][0]
+                evidence += f'同帧可查 {symbol(site["name"])} 的同名调用点 `{site["path"]}:{site["line"]}`。'
+        else:
+            evidence = (f'常驻，覆盖 {r["coverage_pct"]:.2f}% 的帧，普通帧平均 '
+                        f'{r["calls_per_frame"]:.2f} 次、独占 {r["self_per_frame_ms"]:.3f} ms。'
+                        f'第 {r["example_seq"]} 帧调用 {r["example_calls"]} 次。')
+        a += ["", f'{n}. **{symbol(r["name"])}**（`{location(r)}`）{evidence}',
+              f'   {review_prompt(r)}。']
+
+
+def optimization(a, d):
+    o = d["optimization"]
+    priorities(a, o)
+    rule = (f'固定 {o["low_ms"]:g} ms' if o["low_ms"] else
+            "同一连续段前后各 60 帧内其他帧间隔中位数的 1.5 倍，最高 200 ms")
+    a += ["", "## 1. 几乎每帧调用的 Lua 操作", "",
+          f'全程至少 {o["coverage"]:.1%} 的帧有新调用。共 {o["steady_count"]} 项，按 {o["normal"]} 个可用普通帧的平均独占排序，展示前 10 项。'
+          f'共 {o["excluded"]} 帧因零间隔、缺方法或采集异常不参与 Lua 估算。']
+    if d["n"] < 30 or o["normal"] < 30:
+        a += ["", "**普通帧样本少于 30 帧，暂不足以判断长期负载。**"]
+    if o["steady"]:
+        table(a, "Lua 方法 | 调用覆盖率 | 次/普通帧 | 独占 ms/普通帧 | P50 / P95 ms | 示例帧 | 当前源码 | 待核对操作",
+              ([symbol(r["name"]), f'{r["coverage_pct"]:.2f}%', r["calls_per_frame"],
+                r["self_per_frame_ms"], f'{r["p50_ms"]:.3f} / {r["p95_ms"]:.3f}',
+                r["example_seq"], location(r), review_prompt(r)] for r in o["steady"]))
+    else:
+        a += ["", "没有满足覆盖率且普通帧有独占开销的 Lua 方法。", ""]
+    a += ["## 2. low 帧额外执行的 Lua 操作", "",
+          f'帧间隔严格超过{rule}。共 **{o["low_count"]} 帧，{o["episodes"]} 段**，'
+          f'{o["matched"]} 帧有可用 Lua 对照，{o["with_candidates"]} 帧有 Lua 独占候选。',
+          "", "每侧最多取 8 个普通帧，合计至少 3 帧。优先列出独占增量曾达到帧间隔增量 10% 的方法，按命中帧累计增量排序，再补独占峰值增量最大的 5 项。"
+          "次数与独占比较峰值帧和对照中位数。增量比仅供判断量级，不能解释为因果占比或优化收益。"]
+    if o["spikes"]:
+        table(a, "Lua 方法 | 命中帧 / 段 | 增量比 ≥10% 帧 | 累计增量 ms | 峰值帧 | 间隔 ms | 次数（对照 → 峰值） | 独占 ms（对照 → 峰值） | 当前源码 | 待核对操作",
+              ([symbol(r["name"]), f'{r["hits"]} / {r["episodes"]}', r["material"], r["sum_delta_ms"], p["seq"],
+                p["period_ms"], f'{p["base_calls"]:g} → {p["calls"]}',
+                f'{p["base_ms"]:.3f} → {p["ms"]:.3f}', location(r), review_prompt(r)]
+               for r in o["spikes"] for p in [r["peak"]]))
+    else:
+        a += ["", "没有足够证据将 low 帧关联到具体 Lua 独占增量。", ""]
+    if o["unresolved"]:
+        a += ["未定位到独占候选的帧中，" + "，".join(f"{k} {v} 帧" for k, v in o["unresolved"].items()) + "。", ""]
+    sites = [(r, site) for r in o["spikes"] for site in r.get("sites", [])]
+    if sites:
+        a += ["### 从峰值回查业务调用点", "",
+              "同帧含子调用耗时升高，当前源码中也有同名调用。需核对实际对象、版本和分支，同名匹配无法确认调用关系。"]
+        table(a, "峰值帧 | 独占候选 | 可能的调用方 | 调用点 | 调用方含子调用增量 ms",
+              ([r["peak"]["seq"], symbol(r["name"]), symbol(site["name"]),
+                f'{site["path"]}:{site["line"]}', site["incl_delta_ms"]] for r, site in sites))
+    if o["entries"]:
+        a += ["### Lua 入口线索", "", "只展示出现在不足半数帧的具名方法。含子调用时间可能包含同一批下游工作。仅用于回查调用点，不累加或认定为根因。"]
+        table(a, "入口 | 命中帧 | 峰值帧 | 含子调用增量 ms | 源码",
+              ([symbol(r["name"]), r["hits"], r["peak"]["seq"], r["peak"]["delta_ms"], location(r)]
+               for r in o["entries"]))
+    a += ["### 严重卡顿（帧间隔 > 200 ms）", "",
+          f'共 {len(o["severe"])} 帧。原生阶段仅在有明显计时增量时列出，可能嵌套。完整明细见 low_frames.csv。']
+    if o["severe"]:
+        table(a, "帧号 | 间隔 ms | 帧体增量 ms | 脚本独占增量 ms | 最大 Lua 独占增量或缺口 | 原生阶段线索",
+              ([r["seq"], r["period_ms"], r["body_delta_ms"], r["script_delta_ms"],
+                r["lua"] or r["reason"], r["native"] or "证据不足"]
+               for r in sorted(o["severe"], key=lambda r: -r["period_ms"])[:25]))
+    a += ["", f'源码根目录 `{o["source_root"]}`' + ("。" if o["source_available"] else " 不可用。"),
+          "源码提示来自当前文件的局部文本匹配，行号用于复查。需确认代码版本、实际分支、输入是否重复及缓存失效条件。",
+          "完整符号和普通帧统计见 steady_lua.csv。逐项增量见 low_lua.csv，按帧号关联 low_frames.csv 的对照帧。", ""]
+
+
 def single(d):
     p = d["stats"]["period_ms"]
-    a = [f"# 帧耗时分析 · {d['capture']}", "",
+    a = [f"# Lua 优化排查 · {d['capture']}", "",
          f"{d['n']:,} 帧，{d['seconds']:.2f} 秒，平均 **{d['fps']:.2f} FPS**。"
          f"帧间隔 P95 为 {p['p95']:.2f} ms，P99 为 {p['p99']:.2f} ms，最长 {p['max']:.2f} ms。",
-         "", quality(d), "", "## 帧间隔与阶段耗时", "",
-         "单位为 ms。分位数取最近秩。CPU = 脚本独占 + C 独占。各阶段可嵌套，禁止相加或重复扣减。"]
+         "", quality(d)]
+    if "optimization" in d:
+        optimization(a, d)
+    a += ["## 附录 · 录制概况", "",
+          "单位为 ms。分位数取最近秩。CPU = 脚本独占 + C 独占。各阶段可嵌套，禁止相加或重复扣减。"]
     titles = dict(period_ms="帧间隔", drawscene_ms="帧体", cpu_ms="Lua CPU", script_ms="脚本独占",
-                  c_ms="C 独占", wall_ms="Lua 墙钟", outside_ms="帧外", update_ms="Scheduler",
-                  scene_ms="Scene", submit_ms="Renderer", read_ms="getData")
+                  c_ms="C 独占", wall_ms="Lua 墙钟", outside_ms="帧外")
     table(a, "指标 | 均值 | P50 | P95 | P99 | 最大 | 与帧间隔相关系数", (
         [v, *(d["stats"][k][f] for f in ("mean", "p50", "p95", "p99", "max")),
          d["correlations"].get(k)] for k, v in titles.items()
-        if (k not in STAGES or k in d["stages"]) and (k != "outside_ms" or d["version"] >= 6)))
+        if k != "outside_ms" or d["version"] >= 6))
     a.append(f"Lua CPU 累计耗时 / 帧间隔总和为 {d['stats']['cpu_ms']['mean']/p['mean']:.1%}。"
              "相关系数只说明同步变化，未记录的阶段不参与排名。")
     table(a, "严格超过 ms | 帧数 | 占比 % | 帧/分 | 超额 ms/分", (
@@ -59,25 +197,13 @@ def single(d):
         a.append("## 内存观测")
         table(a, "指标 | 平均 MiB | P95 MiB | 最大 MiB",
               ([label, *(d["stats"][k][f]/1024 for f in ("mean", "p95", "max"))] for k, label in measured))
-    a.append("## 慢帧时间线")
-    a.extend(["", f"超过 {d['spike_ms']:g} ms 共 {d['spike_count']} 帧。按发生顺序列出最慢的至多 25 帧。"
-              "原生阶段列的 0 可能表示未采集。"])
-    table(a, "帧号 | 秒 | 间隔 | Lua CPU | 更新 | Scene | Renderer | getData | 首位独占 ms × 次数",
-          ([s[k] for k in "seq t dt cpu update scene submit io top".split()] for s in d["peaks"]))
-    a.append(f"## 每 {d['window']:g} 秒的变化")
-    table(a, "起始秒 | 首帧 | 末帧 | 帧数 | P95 ms | >50 ms 帧 | Lua CPU 均值 ms",
-          ([s[k] for k in "start first last frames p95 slow cpu_ms".split()] for s in d["segments"][:40]))
-    a += ["完整分段见 windows.csv。", "", "## 方法独占热点"]
-    table(a, "录制符号 | 调用数 | 总独占 ms | 独占 ms/帧 | 峰值帧 | 该帧独占 ms",
-          ([name, r[1], r[3], r[3]/d["n"], r[9], r[7]] for name, r in d["top"]))
-    a += ["## 关注方法", "", "以下耗时含子调用，分位数只统计活跃帧。重复帧指同帧调用至少两次。"]
-    table(a, "方法 | 调用 | 活跃帧 | 同帧 >50 ms | 重复帧 | 全程 ms/帧 | 活跃 P50 | 活跃 P95 | 峰值 ms | 峰值帧",
-          ([v["selector"], v["calls"], v["active"], v["slow50"], v["repeated"], v["per_frame"],
-            v["active_ms"]["p50"], v["active_ms"]["p95"], v["active_ms"]["max"], v["peak_seq"]]
-           for v in d["watch"].values() if v["active"]))
-    missing = [v["selector"] for v in d["watch"].values() if not v["active"]]
-    if missing:
-        a.append("未观测到 " + "、".join(missing) + "。请核查功能是否触发或符号是否更名。")
+    a += [f"每 {d['window']:g} 秒的分段见 windows.csv。固定阈值 >{d['spike_ms']:g} ms 共 "
+          f"{d['spike_count']} 帧，见 spikes.csv。"]
+    if d.get("custom_watch"):
+        a += ["", "## 指定关注方法", "", "以下耗时含子调用。重复帧指同帧新调用至少两次。"]
+        table(a, "方法 | 调用 | 活跃帧 | 重复帧 | 全程 ms/帧 | 峰值帧",
+              ([v["selector"], v["calls"], v["active"], v["repeated"], v["per_frame"], v["peak_seq"]]
+               for k in d["custom_watch"] for v in [d["watch"][k]]))
     a += ["", "帧号使用 publish_sequence。明细见 frames.csv、spikes.csv、methods.csv、cpp.csv、io.csv 和 lines.csv。"
           "方法行号通常是定义位置。同帧出现无法证明调用关系。保留 summary.json 供复测使用。"]
     return "\n".join(a) + "\n"
@@ -113,6 +239,14 @@ def comparison(left, right, report):
                   "。匹配时核对的是各组完整路径。", ""])
     a.extend(["## 全程对比", "", "变化按（后 − 前）/ 前计算。时长不同时优先看每分钟帧数和超额耗时。"
               "破折号表示缺数据或分母为零。"])
+    if "optimization" in left and "optimization" in right:
+        x, y = left["optimization"], right["optimization"]
+        if x["low_ms"] != y["low_ms"] or x["coverage"] != y["coverage"]:
+            a += ["两次筛选参数不同，跳过 Lua 候选对比。"]
+        else:
+            a += ["仅比较两边入选且路径和方法名能配对的 Lua 候选。"]
+        if x["low_ms"] is None or y["low_ms"] is None:
+            a += ["自动阈值随场景节奏变化，请同时核对固定阈值和 >200 ms 卡顿。"]
     table(a, "指标 | 前 | 后 | 变化", (
         [r["label"], r["before"], r["after"], None if r["change_pct"] is None else f"{r['change_pct']:+.2f}%"]
         for r in report["metrics"]))

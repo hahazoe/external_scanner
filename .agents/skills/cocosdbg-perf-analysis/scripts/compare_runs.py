@@ -140,6 +140,21 @@ def align(left, right):
     return groups, ""
 
 
+def shortlist(run, section):
+    """Drop ambiguous pairs and never fill a missing candidate with zero."""
+    result = {}
+    for r in run["optimization"][section]:
+        name = symbol(r["name"])
+        path = r["source"].get("path")
+        if not path or name.endswith((".?", ".<anonymous>")):
+            continue
+        key = (path, name)
+        value = (r["sum_delta_ms"] * 60 / run["seconds"] if section == "spikes"
+                 else r["self_per_frame_ms"])
+        result[key] = None if key in result else value
+    return result
+
+
 def compare(left, right):
     groups, reason = align(left, right)
     rows = []
@@ -149,6 +164,17 @@ def compare(left, right):
                          change_pct=100*(b/a-1) if a and b is not None else None))
 
     add("FPS", left["fps"], right["fps"])
+    if "optimization" in left and "optimization" in right:
+        x, y = left["optimization"], right["optimization"]
+        if x["low_ms"] == y["low_ms"]:
+            for key, title in (("low_count", "low 帧/分"), ("episodes", "连续 low 段/分")):
+                add(title, x[key] * 60 / left["seconds"], y[key] * 60 / right["seconds"])
+            if x["coverage"] == y["coverage"]:
+                for section, label in (("steady", "普通帧独占 ms/帧"), ("spikes", "low 独占增量 ms/分")):
+                    before, after = shortlist(left, section), shortlist(right, section)
+                    for key, v in before.items():
+                        if v is not None and after.get(key) is not None:
+                            add(f"{key[1]} {label}", v, after[key])
     for key, label in [("period_ms", "帧间隔"), ("drawscene_ms", "帧体"), ("cpu_ms", "Lua CPU"),
                        ("script_ms", "脚本独占"), ("c_ms", "C 独占")]:
         for field in (("mean", "p50", "p95", "p99", "max") if key == "period_ms" else ("mean", "p95")):

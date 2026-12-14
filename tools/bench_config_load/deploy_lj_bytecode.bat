@@ -5,7 +5,7 @@ cd /d "%~dp0"
 set "PYTHON=E:\msys64\mingw64\bin\python.exe"
 set "LJ_EXE=%~dp0..\..\..\LuaJIT\src\luajit.exe"
 set "YZST_GAME_ROOT=E:\YZST"
-set "YZST_LUA_ROOT=E:\YZST_lua_decrypted"
+set "YZST_LUA_ROOT=E:\YSZT_lua_decrypted"
 
 if not exist "%LJ_EXE%" (
   echo [ERROR] luajit.exe missing: %LJ_EXE%

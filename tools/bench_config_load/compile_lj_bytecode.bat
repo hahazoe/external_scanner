@@ -18,7 +18,7 @@ if not exist "%LJ_DIR%\liblua.dll" (
 echo Using luajit: %LJ_EXE%
 echo OUT: %OUTDIR%
 set "LJBC_OUT=%OUTDIR%"
-set "YZST_LUA_ROOT=E:\YZST_lua_decrypted"
+set "YZST_LUA_ROOT=E:\YSZT_lua_decrypted"
 
 pushd "%LJ_DIR%"
 "%LJ_EXE%" "%~dp0compile_lj_bytecode.lua"

@@ -24,7 +24,7 @@ local repo_root = abspath(script_dir .. "\\..\\..")
 local out_root = (os.getenv("LJBC_OUT") or (repo_root .. "\\build\\generated\\yzst_ljbc"))
   :gsub("\\", "/")
 
-local ROOT = (os.getenv("YZST_LUA_ROOT") or "E:/YZST_lua_decrypted"):gsub("\\", "/")
+local ROOT = (os.getenv("YZST_LUA_ROOT") or "E:/YSZT_lua_decrypted"):gsub("\\", "/")
 local src = ROOT .. "/src"
 
 local function exists_file(path)

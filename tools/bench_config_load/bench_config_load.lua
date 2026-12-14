@@ -27,7 +27,7 @@ local repo_root = abspath(script_dir .. "\\..\\..")
 local report_dir = repo_root .. "\\build\\generated"
 local report_path = report_dir .. "\\bench_config_load.txt"
 
-local ROOT = os.getenv("YZST_LUA_ROOT") or "E:/YZST_lua_decrypted"
+local ROOT = os.getenv("YZST_LUA_ROOT") or "E:/YSZT_lua_decrypted"
 ROOT = ROOT:gsub("\\", "/")
 local LUAC_ROOT = os.getenv("YZST_LUAC_ROOT")
   or ((repo_root .. "\\build\\generated\\yzst_luac"):gsub("\\", "/"))

@@ -6,7 +6,7 @@ set OUTDIR=%ROOT%\build\generated
 set EXE=%OUTDIR%\probe_liblua_bench.exe
 set LOG=%OUTDIR%\bench_liblua_load.txt
 set DLL=E:\YZST_bc_backup\liblua.dll.game_official.bak
-set SRC=E:\YZST_lua_decrypted\src
+set SRC=E:\YSZT_lua_decrypted\src
 set BC=%OUTDIR%\yzst_luac32
 
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"

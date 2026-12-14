@@ -56,10 +56,25 @@ flowchart LR
 | [`third_party/imgui`](third_party/imgui)、[`third_party/implot`](third_party/implot) | UI 依赖 |
 | [`build.bat`](build.bat) | 32 位 MinGW 构建入口 |
 | [`AGENTS.md`](AGENTS.md) | Codex、Antigravity、Cursor 共享的项目指南 |
-| [性能分析技能](.agents/skills/cocosdbg-perf-analysis/SKILL.md) | 离线分析录制、定位慢帧、对比复测结果 |
-| [项目记录索引](.agents/memory/README.md) | 按主题查阅历史分析与开发记录 |
+| [性能分析技能](.agents/skills/cocosdbg-perf-analysis/SKILL.md) | 找出常驻 Lua 操作、low 帧额外工作和严重卡顿线索，对比复测结果 |
 
-构建产物（已在 `.gitignore`）：
+### 外部游戏 Lua 源码
+
+“解密后的源码”指从 YSZT 客户端提取并解密得到的 Lua 源码树，默认目录为 `E:/YSZT_lua_decrypted`，业务逻辑和 UI 分别在 `src/`、`res/` 下。性能分析技能和 `tools/bench_config_load/` 的相关工具沿用 `YZST_LUA_ROOT` 环境变量。
+
+### 离线排查 Lua 开销
+
+```powershell
+$perf = '.agents/skills/cocosdbg-perf-analysis/scripts/perf.py'
+python $perf analyze cocosdbg_capture_20261214_152253
+python $perf inspect cocosdbg_capture_20261214_152253 10485 10486 --method DailyTaskData.isOpenNumDay
+```
+
+将示例文件名和帧号替换为实际录制。先读 `build/generated/perf/<录制名>/report.md`。默认筛选至少 90% 帧有新调用的 Lua 方法，并把间隔超过局部中位数 1.5 倍的帧与附近普通帧比较。超过 200 ms 的帧单列。源码根目录可通过 `--source-root` 指定，完整参数和证据限制见[分析口径](.agents/skills/cocosdbg-perf-analysis/references/analysis.md)。
+
+### 构建产物
+
+以下路径由 `.gitignore` 忽略。
 
 | 路径 | 作用 |
 |------|------|

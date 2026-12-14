@@ -267,6 +267,7 @@ struct Application {
     float spike_threshold_ms;
     bool show_spike_hints;
     bool show_cpp_hooks_plot;
+    bool capture_preview;
     char method_filter[128];
     int method_kind_filter;
     /* Cross-frame analysis (aggregate / spike diff / per-method curve). */
@@ -331,7 +332,7 @@ struct Application {
           selected_sequence(0), paused(false), pending_autosave(false),
           was_recording(false), frame_window(180.0f),
           spike_threshold_ms(16.67f), show_spike_hints(true),
-          show_cpp_hooks_plot(true),
+          show_cpp_hooks_plot(true), capture_preview(false),
           method_kind_filter(0),
           show_cross_frame(false), aggregate_window(600),
           aggregate_cached_size(0),
@@ -608,7 +609,7 @@ struct Application {
             while (pending_trace_events.size() > COCOS_DEBUG_IPC_EVENT_CAP)
                 pending_trace_events.pop_front();
         }
-        if (!paused && session.target_window && !frames.empty()) {
+        if (capture_preview && !paused && session.target_window && !frames.empty()) {
             DWORD now = GetTickCount();
             if (last_preview_tick == 0 || now - last_preview_tick >= 80) {
                 g_preview.capture(session.target_window, frames.back().lua_frame_index);
@@ -780,6 +781,10 @@ struct Application {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("在曲线上叠加 Scheduler / EventDispatcher / 贴图等 C++ 钩子。\n"
                               "drawScene 与 Renderer:render 仍用原来的专用曲线。");
+        ImGui::SameLine();
+        ImGui::Checkbox("Capture screenshots", &capture_preview);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("录制时定期截取目标进程窗口画面用于帧预览（默认关闭）。");
         ImGui::Text("buffered: %u  frame queue: %u  event queue: %u",
                     (unsigned)history.size(), (unsigned)telemetry.queueSize(),
                     (unsigned)telemetry.eventQueueSize());
@@ -1337,7 +1342,7 @@ struct Application {
                 ImVec2 size((float)entry->width * scale, (float)entry->height * scale);
                 ImGui::Image((ImTextureID)entry->texture, size);
             } else {
-                ImGui::TextDisabled("no capture");
+                ImGui::TextDisabled(capture_preview ? "no capture" : "screenshots off");
             }
         }
         ImGui::EndChild();

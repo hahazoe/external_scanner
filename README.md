@@ -55,6 +55,9 @@ flowchart LR
 | [`tests/`](tests/) | IPC、profiler 内核、Lua 5.1、录制格式测试 |
 | [`third_party/imgui`](third_party/imgui)、[`third_party/implot`](third_party/implot) | UI 依赖 |
 | [`build.bat`](build.bat) | 32 位 MinGW 构建入口 |
+| [`AGENTS.md`](AGENTS.md) | Codex、Antigravity、Cursor 共享的项目指南 |
+| [性能分析技能](.agents/skills/cocosdbg-perf-analysis/SKILL.md) | 离线分析录制、定位慢帧、对比复测结果 |
+| [项目记录索引](.agents/memory/README.md) | 按主题查阅历史分析与开发记录 |
 
 构建产物（已在 `.gitignore`）：
 

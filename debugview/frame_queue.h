@@ -7,7 +7,7 @@
 #include <windows.h>
 
 #include <deque>
-#include <vector>
+#include <utility>
 
 class FrameQueue {
 public:
@@ -19,18 +19,18 @@ public:
         DeleteCriticalSection(&lock_);
     }
 
-    void push(const FrameSnapshot &frame) {
+    void push(FrameSnapshot frame) {
         EnterCriticalSection(&lock_);
-        queue_.push_back(frame);
+        queue_.push_back(std::move(frame));
         LeaveCriticalSection(&lock_);
     }
 
-    size_t popBatch(std::vector<FrameSnapshot> *out, size_t max_n) {
+    size_t popBatch(std::deque<FrameSnapshot> *out, size_t max_n) {
         size_t n = 0;
         if (!out || max_n == 0) return 0;
         EnterCriticalSection(&lock_);
         while (!queue_.empty() && n < max_n) {
-            out->push_back(queue_.front());
+            out->push_back(std::move(queue_.front()));
             queue_.pop_front();
             n++;
         }

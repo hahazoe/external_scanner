@@ -179,8 +179,9 @@ public:
     void detach();
     void startIngest();
     void stopIngest();
+    void flushStoppedRecording();
     /* UI thread: drain ingest queue into out (does not touch IPC). */
-    size_t consumeFrames(std::vector<FrameSnapshot> *out, size_t max_n);
+    size_t consumeFrames(std::deque<FrameSnapshot> *out, size_t max_n);
     size_t consumeEvents(std::vector<LuaTraceEventSnapshot> *out, size_t max_n);
     size_t queueSize() const;
     size_t eventQueueSize() const;

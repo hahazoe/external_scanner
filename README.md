@@ -183,6 +183,7 @@ magic 或版本不一致会直接拒绝连接，不读旧协议。
 - magic：`CCDBREC1`（8 字节）
 - 当前写入版本：9；支持读取版本 5 至 9
 - 默认文件名：`cocosdbg_capture_YYYYMMDD_HHMMSS.cocosdbg`
+- 接收队列和录制历史不再按 10,000 帧滚动淘汰。Stop 会在自动保存前取完积压帧。帧数据保存在内存中，长时间录制请注意 32 位查看器的可用内存，必要时分段录制。
 - 内容：帧快照（Lua 方法、C++ hook、行样本、可选 trace 事件）以及窗口预览图
 
 读写实现：[`debugview/recording_io.cpp`](debugview/recording_io.cpp)

@@ -559,21 +559,12 @@ struct Application {
     }
 
     void pollTelemetry() {
-        bool recording_now;
-        std::vector<FrameSnapshot> frames;
+        const bool recording_now = telemetry.recording();
+        const bool saving = session.ipc && pending_autosave && was_recording && !recording_now;
         std::vector<LuaTraceEventSnapshot> events;
-        size_t n;
-
-        /* Always drain the ingest queue (works for live IPC and keeps UI off the hot path). */
-        n = telemetry.consumeFrames(&frames, 4096);
-        for (size_t i = 0; i < frames.size(); i++) {
-            history.push_back(frames[i]);
-            while (history.size() > 10000) {
-                if (selected_sequence == history.front().publish_sequence)
-                    selected_sequence = 0;
-                history.pop_front();
-            }
-        }
+        /* Batch live UI work, but include the entire backlog in a stopped recording. */
+        if (saving) telemetry.flushStoppedRecording();
+        const size_t n = telemetry.consumeFrames(&history, saving ? telemetry.queueSize() : 4096);
         telemetry.consumeEvents(&events, 65536);
         for (size_t i = 0; i < events.size(); i++)
             pending_trace_events.push_back(events[i]);
@@ -586,7 +577,7 @@ struct Application {
                 bool attached = false;
                 if (event.frame_sequence != 0) {
                     if (event.frame_sequence < oldest_frame) {
-                        /* Frame already evicted from history: drop the event. */
+                        /* Event predates the current recording. */
                     } else {
                         /* Trace events are near-real-time; only the history
                            tail can still match, so don't scan it all. */
@@ -609,10 +600,10 @@ struct Application {
             while (pending_trace_events.size() > COCOS_DEBUG_IPC_EVENT_CAP)
                 pending_trace_events.pop_front();
         }
-        if (capture_preview && !paused && session.target_window && !frames.empty()) {
+        if (capture_preview && !paused && session.target_window && n != 0) {
             DWORD now = GetTickCount();
             if (last_preview_tick == 0 || now - last_preview_tick >= 80) {
-                g_preview.capture(session.target_window, frames.back().lua_frame_index);
+                g_preview.capture(session.target_window, history.back().lua_frame_index);
                 last_preview_tick = now;
             }
         }
@@ -621,13 +612,11 @@ struct Application {
             was_recording = false;
             return;
         }
-        recording_now = telemetry.recording();
-        if (pending_autosave && was_recording && !recording_now) {
+        if (saving) {
             pending_autosave = false;
             autosaveCapture();
         }
         was_recording = recording_now;
-        (void)n;
     }
 
     const FrameSnapshot *selectedFrame() const {
